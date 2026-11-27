@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""rename-it-and-it-changes: one file that is a PNG, an HTML page, a ZIP, a PDF,
+a TAR, a shell script and an ISO disk image, all at once, same bytes.
+
+usage:
+  python3 polyglot.py                         # build index.html with every face
+  python3 polyglot.py -o out.png              # same thing, different name (it's the same bytes anyway)
+  python3 polyglot.py --faces png,zip         # build an earlier stage, only some faces
+  python3 polyglot.py --map                   # print the byte map the builder recorded, as json
+  python3 polyglot.py --expect-sh             # print what the shell face should print
+
+standard library only. every face is its own small function below, and they
+all write into one Layout, which is just a bytearray plus a cursor plus notes
+about which format owns which bytes.
+"""
+import argparse, calendar, json, math, os, struct, sys, textwrap, zlib
+
+FACES = ['png', 'html', 'zip', 'pdf', 'tar', 'sh', 'iso']
+COLORS = {'png': '#e3ae1f', 'html': '#cf4f93', 'zip': '#3d8a5c', 'pdf': '#c8432f',
+          'tar': '#8b5e3c', 'sh': '#2f6db5', 'iso': '#6c4fa6'}
+FOLDER = 'rename-it-and-it-changes'
+TITLE = 'rename it and it changes'
+EPOCH = calendar.timegm((2026, 11, 27, 0, 0, 0))
+HERE = os.path.dirname(os.path.abspath(__file__))
+PAYLOAD = ['polyglot.py', 'README.md', 'BUILDING.md', 'verify.sh']
+PNG_SIG = b'\x89PNG\r\n\x1a\n'
+ISO_BASE = 16 * 2048          # volume descriptors start at sector 16, byte 32768
+ISO_SECTORS = 9               # pvd, joliet svd, terminator, 4 path tables, 2 root dirs
+JS_OPEN, JS_CLOSE = b'/*@' + b'js{*/', b'/*}js' + b'@*/'
+
+# bytes that would break bash on line 3 (the IHDR line), or open a tag in html
+SH_BAD = set(b'\n\'"`()<>;&|#\\$!{}[]*?~')
+SH_OPEN = b" 2>/dev/null;:<<'EOT'\n"
+
+
+# ---------------------------------------------------------------- the layout
+
+class Layout:
+    def __init__(self):
+        self.buf = bytearray()
+        self.cur = 0
+        self.marks = []          # (face, start, end, kind, role)
+        self.chunks = []         # [type, header_offset]
+        self.fixups = []         # run after chunk lengths are known
+
+    def at(self, pos, data):
+        end = pos + len(data)
+        if end > len(self.buf):
+            self.buf.extend(bytes(end - len(self.buf)))
+        self.buf[pos:end] = data
+
+    def put(self, data, face=None, role=None, kind='read'):
+        start = self.cur
+        self.at(start, data)
+        self.cur += len(data)
+        if face:
+            self.mark(face, start, self.cur, role, kind)
+        return start
+
+    def pad_to(self, pos):
+        # only moves the cursor: fields written ahead of it (tar header, zip header) must survive
+        assert pos >= self.cur, f'layout overflow: need {self.cur} <= {pos}'
+        if pos > len(self.buf):
+            self.buf.extend(bytes(pos - len(self.buf)))
+        self.cur = pos
+
+    def mark(self, face, start, end, role, kind='read'):
+        if end > start:
+            self.marks.append((face, start, end, kind, role))
+
+    def boundary(self, ctype, safe_len=False):
+        """end the current png chunk and start a new one: crc(4) + length(4) + type(4).
+        it can land anywhere the other formats don't look."""
+        if safe_len:  # heAd's length bytes sit on bash line 3, nudge until they're harmless
+            while SH_BAD & set(struct.pack('>I', self.cur - (self.chunks[-1][1] + 8))):
+                self.put(b'\0')
+        self.chunks.append([ctype, self.cur + 4])
+        self.put(bytes(12))
+        return self.cur
+
+
+def png_chunk_ranges(L):
+    out = []
+    for i, (t, h) in enumerate(L.chunks):
+        end = L.chunks[i + 1][1] - 4 if i + 1 < len(L.chunks) else h + 8
+        out.append((t, h, h + 8, end))
+    return out
+
+
+def finalize(L):
+    ranges = png_chunk_ranges(L)
+    for t, h, ds, de in ranges:
+        L.at(h, struct.pack('>I', de - ds) + t.encode())
+
+    def crcs():
+        for t, h, ds, de in ranges:
+            L.at(de, struct.pack('>I', zlib.crc32(bytes(L.buf[h + 4:de])) & 0xffffffff))
+    crcs()
+    for fn in L.fixups:
+        fn()
+    crcs()   # tar checksums changed bytes inside chunks, so the crcs go last
+    L.mark('png', 0, 8, 'signature')
+    for t, h, ds, de in ranges:
+        L.mark('png', h, ds, f'chunk header, {t}, {de - ds} bytes')
+        if t[0].isupper():
+            L.mark('png', ds, de, f'{t} data')
+        L.mark('png', de, de + 4, f'{t} crc')
+    return bytes(L.buf)
+
+
+# ---------------------------------------------------------------- png face
+
+def ihdr_bytes(w, h):
+    data = struct.pack('>IIBBBBB', w, h, 8, 3, 0, 0, 0)   # 8 bit, palette
+    body = b'IHDR' + data
+    return struct.pack('>I', 13) + body + struct.pack('>I', zlib.crc32(body) & 0xffffffff)
+
+
+def find_shell_safe_size(w0, h0):
+    """walk image sizes until no byte of the IHDR chunk can upset bash"""
+    tries = 0
+    for dw in range(64):
+        for dh in range(64):
+            tries += 1
+            if not SH_BAD & set(ihdr_bytes(w0 + dw, h0 + dh)):
+                return w0 + dw, h0 + dh, tries
+    raise SystemExit('no shell safe ihdr found')
+
+
+def png_start(L, w, h):
+    L.put(PNG_SIG)
+    L.chunks.append(['IHDR', 8])
+    L.put(ihdr_bytes(w, h)[:-4])
+    return L.boundary('heAd')          # data of the first private chunk starts at 41
+
+
+def png_image(L, img):
+    palette, pixels = img
+    L.boundary('PLTE')
+    L.put(palette)
+    L.boundary('IDAT')
+    L.put(pixels)
+
+
+# ---------------------------------------------------------------- the picture
+
+def _font():
+    raw = ("0e11111f111111 1e11111e11111e 0e11101010110e 1c12111111121c 1f10101e10101f "
+           "1f10101e101010 0e11101711110f 1111111f111111 0e04040404040e 0702020202120c "
+           "11121418141211 1010101010101f 111b1515111111 11111915131111 0e11111111110e "
+           "1e11111e101010 0e11111115120d 1e11111e141211 0f10100e01011e 1f040404040404 "
+           "1111111111110e 11111111110a04 1111111515150a 11110a040a1111 1111110a040404 "
+           "1f01020408101f 0e11131519110e 040c040404040e 0e11010204081f 1f02040201110e "
+           "02060a121f0202 1f101e0101110e 0608101e11110e 1f010204080808 0e11110e11110e "
+           "0e11110f01020c 00000000000000 00000000000c0c 000000000c0408 0000001f000000 "
+           "00010204081000 000c0c000c0c00 0c040800000000 02040808080402 08040202020408 "
+           "0004041f040400 00001f001f0000 08040201020408 0000000000001f").split()
+    chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,-/:'()+=>_"
+    out = {}
+    for c, h in zip(chars, raw):
+        out[c] = [int(h[i:i + 2], 16) for i in range(0, 14, 2)]
+    return out
+
+
+FONT = _font()
+
+
+def hexrgb(s):
+    return tuple(int(s[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def mix(a, b, t):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+PAPER, INK, RULE, SOFT = (244, 242, 236), (27, 29, 26), (217, 213, 201), (150, 146, 136)
+
+
+def pattern(face, x, y):
+    """lithology patterns, the way a geologist draws rock types in a core log"""
+    if face == 'png':  return (x % 6 == 1 and y % 6 == 1) or (x % 6 == 4 and y % 6 == 4)
+    if face == 'html': return (x - abs(y % 8 - 4)) % 10 == 0
+    if face == 'zip':  return y % 6 == 2 and (x // 5 + y // 6) % 2 == 0
+    if face == 'pdf':  return y % 8 == 0 or (x + (6 if (y // 8) % 2 else 0)) % 12 == 0
+    if face == 'tar':  return (x + y) % 7 == 0
+    if face == 'sh':   return (x + y) % 9 == 0 or (x - y) % 9 == 0
+    if face == 'iso':  return y % 10 < 3 and (x % 10 == 5 - y % 10 or x % 10 == 5 + y % 10)
+    return False
+
+
+def weights(segs):
+    return [1 + int(math.log2(b - a + 1)) for a, b, on in segs]
+
+
+def render_image(w, h, segs, faces):
+    pal = [PAPER, INK, RULE, SOFT]
+    idx = {}
+    for f in FACES:
+        c = hexrgb(COLORS[f])
+        idx[f] = len(pal)
+        pal += [c, mix(c, INK, 0.45), mix(c, PAPER, 0.72), mix(c, PAPER, 0.55)]
+    rows = [bytearray(w) for _ in range(h)]
+
+    def rect(x0, y0, x1, y1, c):
+        for y in range(max(0, y0), min(h, y1)):
+            rows[y][max(0, x0):min(w, x1)] = bytes([c]) * (min(w, x1) - max(0, x0))
+
+    def text(x, y, s, scale, c):
+        for ch in s.upper():
+            g = FONT.get(ch, FONT[' '])
+            for r, bits in enumerate(g):
+                for col in range(5):
+                    if bits & (16 >> col):
+                        rect(x + col * scale, y + r * scale, x + (col + 1) * scale, y + (r + 1) * scale, c)
+            x += 6 * scale
+
+    text(40, 34, TITLE, 6, 1)
+    text(42, 92, 'this picture is a map of the file it lives in', 2, 3)
+    x0, x1 = 150, w - 40
+    wt = weights(segs)
+    total = sum(wt) or 1
+    xs, acc = [], 0
+    for v in wt:
+        xs.append(x0 + round(acc * (x1 - x0) / total))
+        acc += v
+    xs.append(x1)
+    shown = [f for f in FACES if f in faces]
+    th, gap, y = 46, 12, 140
+    for f in shown:
+        text(40, y + 13, f, 3, 1)
+        base = idx[f]
+        rect(x0, y, x1, y + th, 0)
+        for i, (a, b, on) in enumerate(segs):
+            k = on.get(f)
+            if not k:
+                continue
+            fill, ink = (base, base + 1) if k == 'read' else (base + 2, base + 3)
+            for yy in range(y, y + th):
+                row = rows[yy]
+                for xx in range(xs[i], xs[i + 1]):
+                    row[xx] = ink if pattern(f, xx, yy) else fill
+        for xx in xs:
+            rect(xx, y, xx + 1, y + th, 2)
+        rect(x0, y - 1, x1, y, 1); rect(x0, y + th, x1, y + th + 1, 1)
+        rect(x0 - 1, y - 1, x0, y + th + 1, 1); rect(x1, y - 1, x1 + 1, y + th + 1, 1)
+        y += th + gap
+    text(x0, y + 6, 'byte 0', 2, 3)
+    text(x1 - 6 * 2 * 8, y + 6, 'last byte', 2, 3)
+    text(40, h - 40, 'rename me: .png .html .zip .pdf .tar .sh .iso', 2, 1)
+    raw = b''.join(b'\0' + bytes(r) for r in rows)
+    return b''.join(bytes(c) for c in pal), zlib.compress(raw, 9)
+
+
+# ---------------------------------------------------------------- tar face
+
+def paxrec(key, value):
+    body = b' %s=%s\n' % (key, value)
+    n = len(body) + 1
+    while len(str(n)) + len(body) != n:
+        n += 1
+    return str(n).encode() + body
+
+
+def tar_fields(L, pos, size, typeflag, name=None):
+    if name is not None:
+        L.at(pos, name.encode()[:100].ljust(100, b'\0'))
+    L.at(pos + 100, b'0000644\0' b'0000000\0' b'0000000\0' + b'%011o\0' % size + b'%011o\0' % EPOCH)
+    L.at(pos + 148, b' ' * 8)
+    L.at(pos + 156, typeflag)
+    L.at(pos + 257, b'ustar\x0000')
+    L.at(pos + 265, b'polyglot'.ljust(32, b'\0') + b'polyglot'.ljust(32, b'\0'))
+
+    def checksum():
+        L.at(pos + 148, b' ' * 8)
+        L.at(pos + 148, b'%06o\0 ' % sum(L.buf[pos:pos + 512]))
+    L.fixups.append(checksum)
+
+
+def tar_comment_open(L):
+    """a pax 'comment' record with a fixed 6 digit length (leading zeros are legal),
+    so it can be opened now and closed after everything inside it is placed"""
+    rs = L.put(b'000000 comment=')
+    L.mark('tar', rs, L.cur, 'pax record, comment= (tar parses it and throws the value away)')
+    return rs
+
+
+def tar_comment_close(L, rs, path_rec, align):
+    data = roundup(L.cur + 1 + len(path_rec) + 512, align)
+    L.pad_to(data - 512 - len(path_rec) - 1)
+    L.put(b'\n')
+    L.at(rs, b'%06d' % (L.cur - rs))
+    L.mark('tar', rs + 15, L.cur, 'comment value, discarded by tar', 'raw')
+    L.put(path_rec, 'tar', 'pax record, path= (the real name of the next file)')
+    return data
+
+
+def roundup(n, k):
+    return -(-n // k) * k
+
+
+# ---------------------------------------------------------------- zip face
+
+DOS_TIME, DOS_DATE = 0, ((2026 - 1980) << 9) | (11 << 5) | 27
+
+
+def zip_local_header(f, extra):
+    name = f['zipname'].encode()
+    ext = b''
+    if extra:
+        ext = struct.pack('<HH', 0x7970, extra - 4) + bytes(extra - 4)  # unknown id, readers skip it
+    return struct.pack('<IHHHHHIIIHH', 0x04034b50, 10, 0, 0, DOS_TIME, DOS_DATE,
+                       f['crc'], f['size'], f['size'], len(name), len(ext)) + name + ext
+
+
+def zip_central(L, files, trailer, sector_pad=False):
+    cd = L.cur
+    for f in files:
+        name = f['zipname'].encode()
+        L.put(struct.pack('<IHHHHHHIIIHHHHHII', 0x02014b50, 0x031e, 10, 0, 0, DOS_TIME, DOS_DATE,
+                          f['crc'], f['size'], f['size'], len(name), 0, 0, 0, 0,
+                          0o100644 << 16, f['lfh']) + name,
+              'zip', f'central directory entry, {f["zipname"]}')
+    eocd = L.cur
+    tail = len(trailer) + 16            # the pdf trailer, then the IEND chunk's crc + 12 byte chunk
+    pad = -(eocd + 22 + tail) % 2048 if sector_pad else 0   # hdiutil wants whole sectors
+    comment = pad + tail
+    L.put(struct.pack('<IHHHHIIH', 0x06054b50, 0, 0, len(files), len(files), eocd - cd, cd, comment),
+          'zip', 'end of central directory, comment length covers the rest of the file')
+    L.mark('zip', L.cur, L.cur + comment, 'zip comment, ignored', 'raw')
+    L.pad_to(L.cur + pad)
+    return eocd
+
+
+# ---------------------------------------------------------------- pdf face
+
+PDF_HEADER = b'%PDF-1.7\n'
+
+FACE_TEXT = {
+    'png': ("PNG", "rename it .png, Preview shows a picture",
+            "the file starts with the 8 byte png signature and an IHDR chunk, like every png. after that "
+            "a png is just chunks: a 4 byte length, a 4 letter type, the data, and a crc. if the first "
+            "letter of the type is lowercase the chunk is ancillary, so a decoder that doesn't know it "
+            "skips it, and the third letter has to be uppercase (reserved bit). every other format lives "
+            "inside chunks called heAd, scRp, isOv, fiLe, pdFb and ziPd, which Preview walks past without "
+            "a word. the only chunks it decodes are IHDR, PLTE, IDAT and IEND."),
+    'html': ("HTML", "rename it .html, the browser runs a page",
+             "browsers parse html from byte 0 and never give up, so the png signature and the tar header "
+             "turn into text, and css hides it. the real markup starts a few hundred bytes in and ends with "
+             "<plaintext>, a tag so old it's deprecated, which turns everything after it into raw text, so "
+             "no later byte can ever be read as a tag. the script that draws the page is stored in that "
+             "raw text and gets pulled back out and run."),
+    'zip': ("ZIP", "rename it .zip, Archive Utility unpacks a folder",
+            "zip readers start at the END. they look for the end of central directory record, which says "
+            "where the central directory is, which says where each file's local header is, by absolute "
+            "offset. so whatever comes before doesn't matter. the eocd also has a comment length, and i set "
+            "it to cover everything after the record, the pdf trailer and the png IEND, so the zip ends "
+            "exactly where the file does. the files are stored uncompressed, and their local headers hide "
+            "inside the tar headers."),
+    'pdf': ("PDF", "rename it .pdf, Preview shows these pages",
+            "pdf readers accept the %PDF- header anywhere in the first 1024 bytes, so it sits at byte 158, "
+            "inside the linkname field of the first tar header. then they read from the end: startxref "
+            "points at the xref table, and the table points at every object. startxref lives inside the "
+            "zip comment. the catch is that Preview counts xref offsets from where %PDF- is, not from byte "
+            "0, so every offset in the table is 158 less than the real one."),
+    'tar': ("TAR", "rename it .tar, tar -xf gives you the folder",
+            "a tar is a row of 512 byte blocks and the first one is a header. this file's first header has "
+            "the png signature and the IHDR sitting in its name field, which would be an awful filename, so "
+            "that header is a pax extended header (typeflag x), whose name nobody uses. its first record is "
+            "a comment= that swallows the page, the script, the iso and the picture, and its second record "
+            "is path=, the real name of the first file. the checksums get fixed up last."),
+    'sh': ("SH", "run bash on it, it prints its own map",
+           "bash only refuses a file as binary if its first line has a NUL in it, and the png signature's "
+           "first line (89 50 4E 47 0D) has none. lines 1 and 2 fail as unknown commands. line 3 is the "
+           "IHDR chunk, and its width and height were searched until none of its bytes is a quote, a paren "
+           "or a backtick, then it ends with 2>/dev/null and opens a heredoc that swallows the tar header "
+           "and the page. the script runs and exits before bash ever sees the binary part."),
+    'iso': ("ISO", "rename it .iso, Finder mounts it as a disk",
+            "iso 9660 ignores the first 32 KB of a disc (the system area) and starts its volume descriptors "
+            "at byte 32768, so a png chunk was placed to start its data exactly there. iso addresses files "
+            "by 2048 byte sectors, so every file in here starts on a 2048 boundary, which is also a 512 "
+            "boundary for tar, and the iso points at the same bytes the tar and the zip point at. each file "
+            "is stored once and three archives list it."),
+}
+
+
+def pdf_escape(s):
+    return s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+
+
+class Page:
+    def __init__(self):
+        self.ops = []
+
+    def rect(self, x, y, w, h, rgb):
+        r, g, b = (c / 255 for c in rgb)
+        self.ops.append(f'{r:.3f} {g:.3f} {b:.3f} rg {x:.1f} {y:.1f} {w:.1f} {h:.1f} re f')
+
+    def text(self, x, y, font, size, s, rgb=INK):
+        r, g, b = (c / 255 for c in rgb)
+        self.ops.append(f'{r:.3f} {g:.3f} {b:.3f} rg BT /{font} {size} Tf {x} {y} Td ({pdf_escape(s)}) Tj ET')
+
+    def bytes(self):
+        return '\n'.join(self.ops).encode('latin-1')
+
+
+def pdf_strip(p, segs, faces, y, hl=None):
+    x0, x1 = 110, 744
+    wt = weights(segs)
+    total = sum(wt) or 1
+    th = 30 if hl is None else 22
+    for f in [f for f in FACES if f in faces]:
+        p.text(48, y + th / 2 - 4, 'F2', 11, f.upper(), INK if hl in (None, f) else SOFT)
+        p.rect(x0, y, x1 - x0, th, (255, 255, 255))
+        acc = 0
+        c = hexrgb(COLORS[f]) if hl in (None, f) else (190, 186, 176)
+        for (a, b, on), v in zip(segs, wt):
+            xa = x0 + acc * (x1 - x0) / total
+            acc += v
+            xb = x0 + acc * (x1 - x0) / total
+            k = on.get(f)
+            if k:
+                p.rect(xa, y, xb - xa, th, c if k == 'read' else mix(c, (255, 255, 255), 0.65))
+        y -= th + 6
+    return y
+
+
+def pdf_pages(segs, faces):
+    pages = []
+    p = Page()
+    p.rect(0, 0, 792, 612, PAPER)
+    p.text(48, 540, 'F2', 40, TITLE)
+    p.text(48, 512, 'F1', 14, 'one file, seven formats. this pdf is one of them, and these are all of them:')
+    y = pdf_strip(p, segs, faces, 450)
+    p.text(110, y + 10, 'F1', 9, 'byte 0', SOFT)
+    p.text(700, y + 10, 'F1', 9, 'last byte', SOFT)
+    p.text(48, 60, 'F3', 10, 'same bytes, other names: .png .html .zip .tar .sh .iso', INK)
+    p.text(48, 44, 'F3', 10, 'every strip is the whole file. colour = that format reads those bytes.', SOFT)
+    pages.append(p)
+    for f in [f for f in FACES if f in faces]:
+        name, how, rule = FACE_TEXT[f]
+        p = Page()
+        p.rect(0, 0, 792, 612, PAPER)
+        p.rect(0, 572, 792, 40, hexrgb(COLORS[f]))
+        p.text(48, 490, 'F2', 72, name, hexrgb(COLORS[f]))
+        p.text(48, 462, 'F1', 15, how)
+        y = 420
+        for line in textwrap.wrap(rule, 100):
+            p.text(48, y, 'F1', 12, line)
+            y -= 17
+        pdf_strip(p, segs, faces, 196, hl=f)
+        pages.append(p)
+    return pages
+
+
+def pdf_body(L, H, segs, faces):
+    """objects + classic xref table + trailer. offsets in the table count from the
+    %PDF- header, cuz that's what Preview (and qpdf) do when the header isn't at 0"""
+    pages = pdf_pages(segs, faces)
+    n_fixed = 5
+    objs = {1: b'<</Type/Catalog/Pages 2 0 R>>',
+            3: b'<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
+            4: b'<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>',
+            5: b'<</Type/Font/Subtype/Type1/BaseFont/Courier>>'}
+    kids = []
+    for i, p in enumerate(pages):
+        po, co = n_fixed + 1 + 2 * i, n_fixed + 2 + 2 * i
+        kids.append(b'%d 0 R' % po)
+        objs[po] = (b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 792 612]/Resources<</Font<</F1 3 0 R/F2 4 0 R'
+                    b'/F3 5 0 R>>>>/Contents %d 0 R>>' % co)
+        c = p.bytes()
+        objs[co] = b'<</Length %d>>stream\n' % len(c) + c + b'\nendstream'
+    objs[2] = b'<</Type/Pages/Kids[%s]/Count %d>>' % (b' '.join(kids), len(pages))
+    info = n_fixed + 2 * len(pages) + 1
+    objs[info] = b'<</Title(%s)/Creator(polyglot.py)>>' % TITLE.encode()
+    offsets = {}
+    for num in sorted(objs):
+        s = L.put(b'%d 0 obj\n' % num + objs[num] + b'\nendobj\n', 'pdf', f'object {num}')
+        offsets[num] = s - H
+    x = L.cur
+    xref = b'xref\n0 %d\n0000000000 65535 f \n' % (info + 1)
+    xref += b''.join(b'%010d 00000 n \n' % offsets[i] for i in range(1, info + 1))
+    xref += b'trailer\n<</Size %d/Root 1 0 R/Info %d 0 R>>\n' % (info + 1, info)
+    L.put(xref, 'pdf', 'xref table + trailer, offsets relative to %PDF-')
+    return b'startxref\n%d\n%%%%EOF\n' % (x - H)
+
+
+# ---------------------------------------------------------------- iso face
+
+def b16(n): return struct.pack('<H', n) + struct.pack('>H', n)
+def b32(n): return struct.pack('<I', n) + struct.pack('>I', n)
+
+
+ISO_DATE7 = bytes([2026 - 1900, 11, 27, 0, 0, 0, 0])
+ISO_DATE17 = b'2026112700000000\0'
+
+
+def dir_record(lba, size, flags, name):
+    n = len(name)
+    ln = 33 + n + (1 - n % 2)
+    r = bytes([ln, 0]) + b32(lba) + b32(size) + ISO_DATE7 + bytes([flags, 0, 0]) + b16(1) + bytes([n]) + name
+    return r.ljust(ln, b'\0')
+
+
+def iso_name(path, joliet):
+    base = os.path.basename(path)
+    if joliet:
+        return (base + ';1').encode('utf-16-be')
+    stem, ext = os.path.splitext(base)
+    clean = lambda s: ''.join(c if c.isalnum() else '_' for c in s.upper())
+    return (clean(stem)[:8] + '.' + clean(ext[1:])[:3] + ';1').encode()
+
+
+def iso_structures(files, total_sectors):
+    s = ISO_BASE // 2048
+    pvd_s, svd_s, term_s = s, s + 1, s + 2
+    lpt, mpt, jlpt, jmpt = s + 3, s + 4, s + 5, s + 6
+    root, jroot = s + 7, s + 8
+
+    def path_table(lba, big):
+        return bytes([1, 0]) + struct.pack('>I' if big else '<I', lba) + struct.pack('>H' if big else '<H', 1) + b'\0\0'
+
+    def directory(lba, joliet):
+        recs = dir_record(lba, 2048, 2, b'\0') + dir_record(lba, 2048, 2, b'\1')
+        for f in sorted(files, key=lambda f: iso_name(f['path'], joliet)):
+            recs += dir_record(f['data'] // 2048, f['size'], 0, iso_name(f['path'], joliet))
+        assert len(recs) <= 2048
+        return recs.ljust(2048, b'\0')
+
+    def vd(kind, joliet):
+        v = bytearray(2048)
+        v[0] = kind; v[1:6] = b'CD001'; v[6] = 1
+        txt = (lambda t, n: t.encode('utf-16-be').ljust(n, b'\0')[:n]) if joliet else \
+              (lambda t, n: t.upper().encode().ljust(n, b' ')[:n])
+        v[8:40] = b' ' * 32 if not joliet else ' '.join([''] * 17).encode('utf-16-be')[:32]
+        v[40:72] = txt('RENAME_IT' if not joliet else 'rename-it', 32)
+        v[80:88] = b32(total_sectors)
+        if joliet:
+            v[88:91] = b'%/E'
+        v[120:124] = b16(1); v[124:128] = b16(1); v[128:132] = b16(2048)
+        v[132:140] = b32(10)
+        v[140:144] = struct.pack('<I', jlpt if joliet else lpt)
+        v[148:152] = struct.pack('>I', jmpt if joliet else mpt)
+        r = jroot if joliet else root
+        v[156:190] = dir_record(r, 2048, 2, b'\0')
+        for a, b in ((190, 318), (318, 446), (446, 574), (574, 702), (702, 739), (739, 776), (776, 813)):
+            v[a:b] = b' ' * (b - a)
+        v[318:318 + 9] = b'XEVRION  '
+        v[574:574 + 11] = b'POLYGLOT.PY'
+        v[813:830] = ISO_DATE17; v[830:847] = ISO_DATE17
+        v[847:864] = b'0' * 16 + b'\0'; v[864:881] = b'0' * 16 + b'\0'
+        v[881] = 1
+        return bytes(v)
+
+    term = bytearray(2048); term[0] = 255; term[1:6] = b'CD001'; term[6] = 1
+    sectors = [vd(1, False), vd(2, True), bytes(term),
+               path_table(root, False).ljust(2048, b'\0'), path_table(root, True).ljust(2048, b'\0'),
+               path_table(jroot, False).ljust(2048, b'\0'), path_table(jroot, True).ljust(2048, b'\0'),
+               directory(root, False), directory(jroot, True)]
+    roles = ['primary volume descriptor', 'joliet volume descriptor (long names)', 'volume descriptor set terminator',
+             'path table, little endian', 'path table, big endian', 'joliet path table, little endian',
+             'joliet path table, big endian', 'root directory', 'joliet root directory']
+    sizes = [2048, 2048, 2048, 10, 10, 10, 10, 2048, 2048]
+    return b''.join(sectors), list(zip(roles, sizes))
+
+
+# ---------------------------------------------------------------- shell face
+
+def shell_map(segs, faces, cols=56, color=False):
+    wt = weights(segs)
+    total = sum(wt) or 1
+    edges, acc = [], 0
+    for v in wt:
+        edges.append(round(acc * cols / total)); acc += v
+    edges.append(cols)
+    lines = []
+    for f in [f for f in FACES if f in faces]:
+        cells = [' '] * cols
+        for i, (a, b, on) in enumerate(segs):
+            k = on.get(f)
+            for c in range(edges[i], max(edges[i + 1], edges[i] + 1) if k else edges[i + 1]):
+                if c < cols and k:
+                    cells[c] = '#' if k == 'read' else ('.' if cells[c] != '#' else '#')
+        row = ''.join(cells)
+        if color:
+            r, g, b = hexrgb(COLORS[f])
+            row = f'\033[38;2;{r};{g};{b}m' + row.replace('#', '█').replace('.', '░') + '\033[0m'
+        lines.append(f'  {f:>4}  {row}')
+    return lines
+
+
+def shell_output(segs, faces, color=False):
+    others = ' '.join('.' + f for f in FACES if f in faces and f != 'sh')
+    out = [TITLE, '',
+           'you just ran a picture as a shell script. bash tripped over the first two',
+           'lines (that is the png signature, nothing inside the file can stop that, so',
+           'the script wiped those two errors off your terminal) and everything after',
+           'that was planned. this is the whole file, byte 0 on the left:', '']
+    out += shell_map(segs, faces, color=color)
+    out += ['', '  # = this format reads these bytes   . = reads them and throws them away', '',
+            f'same bytes, other names: {others}',
+            'try it: cp this-file x.zip && unzip x.zip', '']
+    return '\n'.join(out) + '\n'
+
+
+def shell_script(segs, faces):
+    plain = shell_output(segs, faces).encode()
+    color = shell_output(segs, faces, color=True).encode()
+    return (b"[ -t 2 ] && printf '\\033[2A\\033[J' >&2\n"
+            b"if [ -t 1 ]; then cat <<'MAP'\n" + color + b"MAP\nelse cat <<'MAP'\n" + plain + b"MAP\nfi\nexit 0\n")
+
+
+# ---------------------------------------------------------------- html face
+
+HTML_HEAD = b'''<html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>rename it and it changes</title>
+<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
+<link rel=stylesheet href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Spline+Sans+Mono:wght@400;500&display=swap">
+<style>html,body{margin:0;background:#f4f2ec}body{font-size:0;color:transparent}plaintext{display:none!important}#app{font-size:16px;color:#1b1d1a}</style>
+</head><body><div id=app></div>
+<script>addEventListener("DOMContentLoaded",function(){var t=document.querySelector("plaintext").textContent;(0,eval)(t.slice(t.indexOf("/*@"+"js{*/"),t.indexOf("/*}js"+"@*/")))})</script>
+<plaintext>'''
+
+
+def page_js():
+    return JS_OPEN + PAGE_JS.encode() + JS_CLOSE
+
+
+# ---------------------------------------------------------------- the build
+
+def load_files():
+    files = []
+    for name in PAYLOAD:
+        p = os.path.join(HERE, name)
+        if os.path.exists(p):
+            data = open(p, 'rb').read()
+            files.append({'path': name, 'zipname': f'{FOLDER}/{name}', 'body': data,
+                          'size': len(data), 'crc': zlib.crc32(data) & 0xffffffff})
+    return files
+
+
+def build(files, faces, size, img, segs):
+    has = lambda f: f in faces
+    L = Layout()
+    w, h = size
+    png_start(L, w, h)                                    # cursor at 41
+
+    if has('sh'):
+        L.put(SH_OPEN)
+    if has('tar'):
+        tar_fields(L, 0, 0, b'x')                           # name field keeps the png bytes
+        if has('pdf'):
+            H = 157                                         # inside the linkname field
+            L.at(H, PDF_HEADER)
+        L.pad_to(512)
+        rs = tar_comment_open(L)
+    elif has('pdf'):
+        H = L.put(PDF_HEADER)
+    if has('pdf'):
+        L.mark('pdf', H, H + len(PDF_HEADER), '%PDF- header, inside the first 1024 bytes')
+
+    if has('html'):
+        hs = L.put(HTML_HEAD, 'html', 'the page markup, it ends with <plaintext>')
+        L.mark('html', 0, hs, 'text before the page, hidden by css', 'raw')
+    if has('sh'):
+        eot = L.put(b'\nEOT\n')
+        L.mark('sh', 0, 6, 'line 1, the png signature, command not found')
+        L.mark('sh', 6, 8, 'line 2, command not found')
+        L.mark('sh', 8, 41 + len(SH_OPEN), 'line 3, the IHDR, errors silenced, opens a heredoc')
+        L.mark('sh', 41 + len(SH_OPEN), L.cur, 'heredoc body, read and ignored', 'raw')
+        L.put(shell_script(segs, faces), 'sh', 'the script, it ends with exit 0')
+
+    # the system area of the iso (first 32 KB) gets filled with whatever fits
+    later = []
+    floating = []
+    if has('html'):
+        floating.append(('scRp', page_js()))
+    floating.append(('img', None))
+    first = True
+    for kind, blob in floating:
+        size_needed = (12 + len(blob)) if blob else 24 + len(img[0]) + len(img[1])
+        if has('iso') and L.cur + size_needed + 12 > ISO_BASE:
+            later.append((kind, blob)); continue
+        place_floating(L, kind, blob, img, first and has('sh'))
+        first = False
+
+    if has('iso'):
+        L.pad_to(ISO_BASE - 12)
+        L.boundary('isOv', first and has('sh'))
+        first = False
+        iso_at = L.cur
+        L.put(bytes(ISO_SECTORS * 2048))
+    for kind, blob in later:
+        place_floating(L, kind, blob, img, first and has('sh'))
+        first = False
+
+    align = 2048 if has('iso') else 512
+    for i, f in enumerate(files):
+        if has('tar'):
+            prec = paxrec(b'path', f['zipname'].encode())
+            if i > 0:
+                hp = L.cur
+                tar_fields(L, hp, 0, b'x', 'PaxHeader')
+                L.pad_to(hp + 512)
+                rs = tar_comment_open(L)
+            L.boundary('fiLe', first and has('sh'))
+            first = False
+            data = tar_comment_close(L, rs, prec, align)
+            hdr_pos = 0 if i == 0 else hp
+            tar_fix_size(L, hdr_pos, data - 512 - (hdr_pos + 512))
+            L.mark('tar', hdr_pos, hdr_pos + 512,
+                   'pax extended header block (typeflag x), name field = png signature + IHDR' if i == 0
+                   else 'pax extended header block (typeflag x)')
+            tar_fields(L, data - 512, f['size'], b'0', f['zipname'])
+            L.mark('tar', data - 512, data, f'ustar header, {f["zipname"]}')
+            if has('zip'):
+                lfh = zip_local_header(f, 167 - 30 - len(f['zipname'].encode()))
+                f['lfh'] = data - len(lfh)          # it sits in the tar header's prefix field
+                L.at(f['lfh'], lfh)
+            L.pad_to(data)
+        else:
+            L.boundary('fiLe', first and has('sh'))
+            first = False
+            if has('zip'):
+                n = 30 + len(f['zipname'].encode())
+                data = roundup(L.cur + n + 4, align) if has('iso') else L.cur + n
+                lfh = zip_local_header(f, data - L.cur - n)
+                f['lfh'] = L.put(lfh)
+            else:
+                data = roundup(L.cur, align) if has('iso') else L.cur
+                L.pad_to(data)
+        if has('zip'):
+            L.mark('zip', f['lfh'], data, f'local file header, {f["zipname"]}')
+        f['data'] = L.put(f['body'])
+        for face, ok in (('tar', has('tar')), ('zip', has('zip')), ('iso', has('iso'))):
+            if ok:
+                L.mark(face, data, L.cur, f'file data, {f["path"]} (stored once, shared)')
+        if has('tar'):
+            L.pad_to(roundup(L.cur, 512))
+    if has('tar'):
+        L.put(bytes(1024), 'tar', 'end of archive, two zero blocks')
+
+    if has('iso'):
+        end_sector = roundup(L.cur, 2048) // 2048
+        blob, roles = iso_structures(files, end_sector)
+        L.at(iso_at, blob)
+        for k, (role, sz) in enumerate(roles):
+            L.mark('iso', iso_at + k * 2048, iso_at + k * 2048 + sz, role)
+
+    trailer = b''
+    if has('pdf'):
+        L.boundary('pdFb', first and has('sh'))
+        first = False
+        trailer = pdf_body(L, H, segs, faces)
+        if not has('zip'):
+            if has('iso'):
+                L.pad_to(L.cur - (L.cur + len(trailer) + 16) % 2048 + 2048)
+            L.put(trailer, 'pdf', 'startxref + %%EOF')
+    if has('zip'):
+        L.boundary('ziPd', first and has('sh'))
+        first = False
+        zip_central(L, files, trailer, has('iso'))
+        if trailer:
+            L.put(trailer, 'pdf', 'startxref + %%EOF, inside the zip comment')
+    elif has('iso') and not has('pdf'):
+        L.pad_to(L.cur - (L.cur + 16) % 2048 + 2048)
+    L.boundary('IEND', first and has('sh'))
+    L.put(bytes(4))
+    assert not has('iso') or len(L.buf) % 2048 == 0
+    return finalize(L), L.marks
+
+
+def tar_fix_size(L, pos, size):
+    L.at(pos + 124, b'%011o\0' % size)
+
+
+def place_floating(L, kind, blob, img, safe):
+    if kind == 'scRp':
+        L.boundary('scRp', safe)
+        L.put(blob, 'html', 'the page script, read back out of the <plaintext> text')
+    else:
+        L.boundary('PLTE', safe)
+        L.put(img[0])
+        L.boundary('IDAT')
+        L.put(img[1])
+
+
+def segments(marks, total):
+    cuts = sorted({0, total} | {m[1] for m in marks} | {m[2] for m in marks})
+    segs = []
+    for a, b in zip(cuts, cuts[1:]):
+        on = {}
+        for f, s, e, k, r in marks:
+            if s <= a and e >= b and on.get(f) != 'read':
+                on[f] = k
+        segs.append((a, b, on))
+    return segs
+
+
+def make(faces):
+    files = load_files()
+    w, h, tries = find_shell_safe_size(1200, 630) if 'sh' in faces else (1200, 630, 0)
+    segs = [(0, 1, {})]
+    prev = None
+    for rounds in range(1, 12):
+        img = render_image(w, h, segs, faces)
+        data, marks = build(files, faces, (w, h), img, segs)
+        segs = segments(marks, len(data))
+        if data == prev:
+            break
+        prev = data
+    else:
+        raise SystemExit('layout did not settle')
+    return data, marks, {'width': w, 'height': h, 'ihdr_tries': tries, 'rounds': rounds}, segs
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('-o', '--out', default=os.path.join(HERE, 'index.html'))
+    ap.add_argument('--faces', default=','.join(FACES))
+    ap.add_argument('--map', action='store_true', help='print the recorded byte map as json')
+    ap.add_argument('--expect-sh', action='store_true', help='print what the shell face prints')
+    a = ap.parse_args()
+    faces = [f for f in a.faces.split(',') if f]
+    bad = set(faces) - set(FACES)
+    if bad or 'png' not in faces:
+        raise SystemExit(f'faces must include png, unknown: {bad}')
+    data, marks, info, segs = make(faces)
+    if a.map:
+        print(json.dumps(sorted([f, s, e, k] for f, s, e, k, r in marks)))
+        return
+    if a.expect_sh:
+        sys.stdout.write(shell_output(segs, faces))
+        return
+    open(a.out, 'wb').write(data)
+    print(f'{a.out}: {len(data)} bytes, faces {",".join(faces)}, image {info["width"]}x{info["height"]}'
+          f' ({info["ihdr_tries"]} ihdr tries), settled in {info["rounds"]} rounds')
+
+
+PAGE_JS = r'''
+console.log("page script placeholder");
+'''
+
+if __name__ == '__main__':
+    main()
