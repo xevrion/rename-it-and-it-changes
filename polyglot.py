@@ -414,12 +414,17 @@ def pdf_strip(p, segs, faces, y, hl=None):
         p.rect(x0, y, x1 - x0, th, (255, 255, 255))
         acc = 0
         c = hexrgb(COLORS[f]) if hl in (None, f) else (190, 186, 176)
+        runs = []                       # merge neighbours of the same kind, or the joins show as hairlines
         for (a, b, on), v in zip(segs, wt):
-            xa = x0 + acc * (x1 - x0) / total
-            acc += v
-            xb = x0 + acc * (x1 - x0) / total
             k = on.get(f)
+            if runs and runs[-1][0] == k:
+                runs[-1][2] = acc + v
+            else:
+                runs.append([k, acc, acc + v])
+            acc += v
+        for k, ra, rb in runs:
             if k:
+                xa, xb = x0 + ra * (x1 - x0) / total, x0 + rb * (x1 - x0) / total
                 p.rect(xa, y, xb - xa, th, c if k == 'read' else mix(c, (255, 255, 255), 0.65))
         y -= th + 6
     return y
