@@ -26,6 +26,7 @@ PAYLOAD = ['polyglot.py', 'README.md', 'BUILDING.md', 'verify.sh']
 PNG_SIG = b'\x89PNG\r\n\x1a\n'
 ISO_BASE = 16 * 2048          # volume descriptors start at sector 16, byte 32768
 ISO_SECTORS = 9               # pvd, joliet svd, terminator, 4 path tables, 2 root dirs
+IMG_SLOT = 16384               # bytes reserved for PLTE + IDAT + padding
 JS_OPEN, JS_CLOSE = b'/*@' + b'js{*/', b'/*}js' + b'@*/'
 
 # bytes that would break bash on line 3 (the IHDR line), or open a tag in html
@@ -678,7 +679,7 @@ def build(files, faces, size, img, segs):
     floating.append(('img', None))
     first = True
     for kind, blob in floating:
-        size_needed = (12 + len(blob)) if blob else 24 + len(img[0]) + len(img[1])
+        size_needed = (12 + len(blob)) if blob else IMG_SLOT
         if has('iso') and L.cur + size_needed + 12 > ISO_BASE:
             later.append((kind, blob)); continue
         place_floating(L, kind, blob, img, first and has('sh'))
@@ -766,6 +767,12 @@ def build(files, faces, size, img, segs):
         L.pad_to(L.cur - (L.cur + 16) % 2048 + 2048)
     L.boundary('IEND', first and has('sh'))
     L.put(bytes(4))
+    if has('html'):   # after <plaintext> the browser reads every byte as text, except the script it runs
+        js = [(s, e) for f, s, e, k, r in L.marks if f == 'html' and r.startswith('the page script')]
+        a = hs + len(HTML_HEAD)
+        for s, e in js + [(L.cur, L.cur)]:
+            L.mark('html', a, s, 'raw text inside <plaintext>, hidden', 'raw')
+            a = e
     assert not has('iso') or len(L.buf) % 2048 == 0
     return finalize(L), L.marks
 
@@ -779,10 +786,16 @@ def place_floating(L, kind, blob, img, safe):
         L.boundary('scRp', safe)
         L.put(blob, 'html', 'the page script, read back out of the <plaintext> text')
     else:
+        # the picture is a map of the file, so its size can't be allowed to move the file
+        # around (it did, and the layout flip-flopped forever). a fixed slot, filled with paDd.
+        start = L.cur
         L.boundary('PLTE', safe)
         L.put(img[0])
         L.boundary('IDAT')
         L.put(img[1])
+        L.boundary('paDd')
+        assert L.cur <= start + IMG_SLOT, 'picture outgrew its slot'
+        L.pad_to(start + IMG_SLOT)
 
 
 def segments(marks, total):
@@ -838,7 +851,338 @@ def main():
 
 
 PAGE_JS = r'''
-console.log("page script placeholder");
+(() => {
+const app = document.getElementById('app');
+for (const n of [...document.body.childNodes]) if (n.nodeType === 3) n.remove();
+const FACES = [['png','PNG','#e3ae1f'],['html','HTML','#cf4f93'],['zip','ZIP','#3d8a5c'],['pdf','PDF','#c8432f'],
+               ['tar','TAR','#8b5e3c'],['sh','SH','#2f6db5'],['iso','ISO','#6c4fa6']];
+const COLOR = Object.fromEntries(FACES.map(f => [f[0], f[2]]));
+
+// lithology patterns, one per format, the same ones the png face draws
+const PAT = {
+  png: c => `<circle cx='1.5' cy='1.5' r='.95' fill='${c}'/><circle cx='4.5' cy='4.5' r='.95' fill='${c}'/>`,
+  html: c => `<path d='M0 1 L5 5 L10 1' stroke='${c}' fill='none' stroke-width='1.1'/>`,
+  zip: c => `<path d='M0 2.5 H5 M5 5.5 H10' stroke='${c}' stroke-width='1.1'/>`,
+  pdf: c => `<path d='M0 .5 H12 M0 8.5 H12 M.5 0 V8 M6.5 8 V16' stroke='${c}' stroke-width='1'/>`,
+  tar: c => `<path d='M-1 8 L8 -1 M6 8 L8 6' stroke='${c}' stroke-width='1'/>`,
+  sh: c => `<path d='M0 0 L9 9 M9 0 L0 9' stroke='${c}' stroke-width='.9'/>`,
+  iso: c => `<path d='M2 1.5 L5 5 L8 1.5' stroke='${c}' fill='none' stroke-width='1.1'/>`,
+};
+const TILE = {png:[6,6], html:[10,6], zip:[10,8], pdf:[12,16], tar:[7,7], sh:[9,9], iso:[10,10]};
+const mixc = (a, b, t) => '#' + [1,3,5].map(i => Math.round(parseInt(a.substr(i,2),16)*(1-t) + parseInt(b.substr(i,2),16)*t).toString(16).padStart(2,'0')).join('');
+function bg(face, kind) {
+  const base = COLOR[face], [w, h] = TILE[face];
+  const fill = kind === 'read' ? base : mixc(base, '#f4f2ec', .74);
+  const ink = kind === 'read' ? mixc(base, '#1b1d1a', .45) : mixc(base, '#f4f2ec', .45);
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'><rect width='${w}' height='${h}' fill='${fill}'/>${PAT[face](ink)}</svg>`;
+  return `url('data:image/svg+xml,${encodeURIComponent(svg).replace(/'/g, '%27')}')`;
+}
+
+const css = `
+:root{--paper:#f4f2ec;--ink:#1b1d1a;--rule:#d9d5c9;--soft:#77746b;--depth:76px;--side:340px}
+*{box-sizing:border-box}
+html{scrollbar-width:thin;scrollbar-color:#b9b4a6 transparent}
+::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:#b9b4a6;border-radius:4px}
+#app{font-family:Archivo,system-ui,sans-serif;max-width:1360px;margin:0 auto;padding:44px 32px 72px;-webkit-font-smoothing:antialiased}
+.mono{font-family:"Spline Sans Mono",ui-monospace,monospace}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,520px);gap:40px;align-items:end;margin-bottom:40px}
+h1{font-size:clamp(46px,8.4vw,128px);font-weight:800;font-stretch:62%;letter-spacing:-.025em;line-height:.84;margin:0;text-transform:uppercase}
+h1 span{display:block}
+.sub{font-size:17px;font-stretch:85%;margin:20px 0 0;color:var(--soft);max-width:34ch;line-height:1.35}
+.sub b{color:var(--ink);font-weight:600}
+.core{margin:0}
+.core img{display:block;width:100%;height:auto;aspect-ratio:1200/630;background:#fff;border:1px solid var(--ink);box-shadow:0 22px 44px -26px rgba(27,29,26,.5)}
+.core figcaption{font-size:12.5px;font-stretch:85%;color:var(--soft);margin-top:9px}
+.faces{display:grid;grid-template-columns:var(--depth) repeat(7,minmax(0,1fr)) var(--side);border-top:2px solid var(--ink)}
+.face{padding:14px 10px 16px;border-left:1px solid var(--rule);display:flex;flex-direction:column;gap:8px;min-width:0;transition:background-color .2s}
+.face:hover{background:#fff}
+.face .sw{height:10px;border:1px solid var(--ink)}
+.face b{font-size:30px;font-weight:800;font-stretch:62%;line-height:1}
+.face .info{font-size:12.5px;font-stretch:85%;line-height:1.3;color:var(--soft);min-height:2.6em}
+.face .info i{font-style:normal;color:var(--ink);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dl{appearance:none;border:1.5px solid var(--ink);background:var(--paper);color:var(--ink);font:600 13px/1 Archivo,sans-serif;font-stretch:85%;padding:9px 6px;text-align:center;text-decoration:none;cursor:pointer;transition:transform .12s,background-color .12s,color .12s;user-select:none}
+.dl:hover{background:var(--ink);color:var(--paper)}
+.dl:active{transform:translateY(1px) scale(.98)}
+.sha{font-size:9.5px;line-height:1.35;color:var(--soft);word-break:break-all}
+.note{padding:14px 0 16px 20px;font-size:13px;font-stretch:85%;color:var(--soft);line-height:1.4;border-left:1px solid var(--rule)}
+.note b{display:block;color:var(--ink);font-size:15px;font-weight:600;margin-bottom:4px}
+.well{display:grid;grid-template-columns:minmax(0,1fr) var(--side);align-items:start;border-top:2px solid var(--ink)}
+.trk{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:var(--depth) repeat(7,minmax(0,1fr));background:var(--paper);border-bottom:1px solid var(--ink)}
+.trk div{font:700 11px/1 Archivo,sans-serif;font-stretch:75%;letter-spacing:.06em;padding:8px 10px;border-left:1px solid var(--rule)}
+.trk div:first-child{border-left:0;color:var(--soft);font-weight:500}
+.row{display:grid;grid-template-columns:var(--depth) repeat(7,minmax(0,1fr));border-bottom:1px solid rgba(27,29,26,.12);cursor:crosshair;position:relative}
+.row .d{font-size:10.5px;color:var(--soft);padding:3px 8px 0 0;text-align:right;line-height:1;overflow:hidden}
+.row .c{border-left:1px solid var(--rule);transition:opacity .2s}
+.row.sel{outline:2px solid var(--ink);outline-offset:-1px;z-index:1}
+.row.sel .d{color:var(--ink);font-weight:500}
+.log.focus .c:not(.t-focus){opacity:.15}
+.detail{position:sticky;top:0;padding:18px 0 18px 20px;border-left:1px solid var(--rule);max-height:100vh;overflow:auto}
+.detail .rng{font-size:28px;font-weight:800;font-stretch:62%;line-height:1}
+.detail .len{font-size:12px;color:var(--soft);margin:7px 0 14px}
+.detail ul{list-style:none;margin:0 0 14px;padding:0}
+.detail li{display:grid;grid-template-columns:20px 44px minmax(0,1fr);gap:4px;font-size:13.5px;font-stretch:90%;line-height:1.35;padding:7px 0;border-top:1px solid var(--rule)}
+.detail li .s{width:14px;height:14px;border:1px solid var(--ink);margin-top:2px}
+.detail li b{font-weight:700;font-stretch:70%;font-size:14px}
+.detail li.raw{color:var(--soft)}
+.detail .none{font-size:12.5px;color:var(--soft);margin:0 0 14px;line-height:1.4}
+.hex{font-size:10.5px;line-height:1.55;margin:0;white-space:pre;color:#3b3d39;background:#fff;border:1px solid var(--rule);padding:10px;overflow:hidden}
+.hex em{font-style:normal;color:#a19d92}
+.foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 20px;margin-top:28px;font-size:13px;font-stretch:85%;color:var(--soft)}
+.foot a{color:var(--ink)}
+.drop{border:2px dashed var(--ink);padding:40px;text-align:center;font-size:18px;font-stretch:85%;line-height:1.4;margin:20px 0}
+@media (max-width:1100px){
+  :root{--depth:58px}
+  .top{grid-template-columns:1fr;gap:26px}
+  .faces{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+  .faces .lead{display:none}
+  .face,.note{border-bottom:1px solid var(--rule)}
+  .well{grid-template-columns:minmax(0,1fr)}
+  .detail{position:sticky;bottom:0;top:auto;background:var(--paper);border-left:0;border-top:2px solid var(--ink);padding:12px 0;max-height:40vh;z-index:3}
+  .detail .hex{display:none}
+}
+@media (max-width:520px){
+  #app{padding:28px 16px 60px}
+  .faces{grid-template-columns:1fr 1fr}
+  .note{grid-column:1/-1;padding-left:10px}
+  .trk div{padding:8px 2px;font-size:9px;letter-spacing:0;text-align:center}
+  .row .d{font-size:8.5px;padding-right:4px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+`;
+const st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+
+app.innerHTML = `<header class=top><div><h1><span>rename it</span><span>and it</span><span>changes</span></h1>
+<p class=sub>one file, seven formats, the exact same bytes. <b id=size></b></p></div>
+<figure class=core><img id=self alt="this file, decoded as a png"><figcaption>this file, opened as a png. it's a picture of its own byte map.</figcaption></figure></header>
+<div id=body><p class=sub>reading my own bytes...</p></div>`;
+
+const str = (b, a, e) => { let s = ''; for (let i = a; i < e; i++) s += String.fromCharCode(b[i]); return s; };
+const be32 = (b, o) => b[o] * 16777216 + (b[o+1] << 16) + (b[o+2] << 8) + b[o+3];
+const le32 = (b, o) => b[o] + (b[o+1] << 8) + (b[o+2] << 16) + b[o+3] * 16777216;
+const le16 = (b, o) => b[o] | b[o+1] << 8;
+
+// read the file the way each format's reader would, and note every range it touches
+function dissect(b) {
+  const T = new TextDecoder('latin1').decode(b), M = [], info = {};
+  const mk = (f, a, e, k, r) => { if (e > a) M.push({f, a, e, k, r}); };
+
+  mk('png', 0, 8, 'read', 'png signature, 89 50 4E 47 0D 0A 1A 0A');
+  let p = 8; info.chunks = [];
+  while (p + 8 <= b.length) {
+    const n = be32(b, p), t = str(b, p + 4, p + 8);
+    info.chunks.push(t);
+    mk('png', p, p + 8, 'read', `chunk header: type ${t}, ${n} bytes` + (t.charCodeAt(0) > 96 ? '. lowercase first letter, so the decoder skips the data' : ''));
+    if (t.charCodeAt(0) < 97) mk('png', p + 8, p + 8 + n, 'read', t === 'IHDR' ? `IHDR: ${be32(b, p+8)} x ${be32(b, p+12)}, 8 bit palette` : `${t} data`);
+    if (t === 'IHDR') info.size = [be32(b, p + 8), be32(b, p + 12)];
+    mk('png', p + 8 + n, p + 12 + n, 'read', `${t} crc32`);
+    p += 12 + n;
+    if (t === 'IEND') break;
+  }
+
+  if (T.indexOf("<<'EOT'\n") > 0) {
+    const l3 = T.indexOf('\n', 8) + 1, eot = T.indexOf('\nEOT\n', l3) + 5, ex = T.indexOf('\nexit 0\n', eot) + 8;
+    mk('sh', 0, 6, 'read', 'line 1 is "\\x89PNG\\r", command not found');
+    mk('sh', 6, 8, 'read', 'line 2 is "\\x1a", command not found');
+    mk('sh', 8, l3, 'read', "line 3 is the IHDR, then 2>/dev/null;:<<'EOT' hides its error and opens a heredoc");
+    mk('sh', l3, eot, 'raw', 'heredoc body, bash feeds it to : and throws it away');
+    mk('sh', eot, ex, 'read', 'the actual script. it ends with exit 0, so bash never reaches the binary');
+    info.shLines = T.slice(eot, ex).split('\n').length - 1;
+  }
+
+  const hs = T.indexOf('<html');
+  if (hs >= 0) {
+    const pe = T.indexOf('>', T.indexOf('<plaintext', hs)) + 1;
+    const O = '/*@' + 'js{*/', C = '/*}js' + '@*/';
+    const js = T.indexOf(O), je = T.indexOf(C) + C.length;
+    mk('html', 0, hs, 'raw', 'text before <html>. the browser shows it as text, css hides it');
+    mk('html', hs, pe, 'read', 'the page markup, it ends with <plaintext>');
+    mk('html', pe, js, 'raw', 'raw text inside <plaintext>, hidden');
+    mk('html', js, je, 'read', "this page's script, read back out of the <plaintext> text and run");
+    mk('html', je, b.length, 'raw', 'raw text inside <plaintext>, hidden');
+  }
+
+  if (str(b, 257, 262) === 'ustar') {
+    let q = 0, path = null; info.tar = [];
+    for (;;) {
+      if (q + 512 > b.length) break;
+      let zero = true; for (let i = 0; i < 512; i++) if (b[q + i]) { zero = false; break; }
+      if (zero) { mk('tar', q, q + 1024, 'read', 'end of archive, two zero blocks'); break; }
+      const size = parseInt(str(b, q + 124, q + 136).replace(/\0.*$/s, '').trim() || '0', 8);
+      const ty = String.fromCharCode(b[q + 156]);
+      if (ty === 'x') {
+        mk('tar', q, q + 512, 'read', q === 0 ? 'pax header block, typeflag x. its name field is the png signature and IHDR, and nobody uses the name of a pax header' : 'pax header block, typeflag x');
+        let r = q + 512; const end = r + size;
+        while (r < end) {
+          const sp = T.indexOf(' ', r), n = parseInt(T.slice(r, sp), 10), eq = T.indexOf('=', sp), key = T.slice(sp + 1, eq);
+          if (key === 'comment') { mk('tar', r, eq + 1, 'read', 'pax record "comment=", its value is thrown away'); mk('tar', eq + 1, r + n, 'raw', `comment value, ${n - (eq + 1 - r)} bytes tar parses and discards`); }
+          else { mk('tar', r, r + n, 'read', `pax record ${key}=${T.slice(eq + 1, r + n - 1)}`); if (key === 'path') path = T.slice(eq + 1, r + n - 1); }
+          r += n;
+        }
+      } else {
+        const name = path || str(b, q, q + 100).replace(/\0.*$/s, '');
+        mk('tar', q, q + 512, 'read', `ustar header for ${name}. its prefix field holds a zip local header`);
+        mk('tar', q + 512, q + 512 + size, 'read', `file data, ${name}`);
+        info.tar.push([name, size]); path = null;
+      }
+      q += 512 + Math.ceil(size / 512) * 512;
+    }
+  }
+
+  const e = T.lastIndexOf('PK\x05\x06');
+  if (e >= 0) {
+    const cnt = le16(b, e + 10), cdo = le32(b, e + 16), cl = le16(b, e + 20);
+    mk('zip', e, e + 22, 'read', `end of central directory: ${cnt} files, central directory at ${cdo}, comment ${cl} bytes`);
+    mk('zip', e + 22, e + 22 + cl, 'raw', 'zip comment. the pdf trailer and the png IEND live in here');
+    let c = cdo; info.zip = [];
+    for (let i = 0; i < cnt; i++) {
+      const n = le16(b, c + 28), m = le16(b, c + 30), k = le16(b, c + 32), cs = le32(b, c + 20), off = le32(b, c + 42), name = str(b, c + 46, c + 46 + n);
+      mk('zip', c, c + 46 + n + m + k, 'read', `central directory entry, ${name}, local header at ${off}`);
+      const ln = le16(b, off + 26), lx = le16(b, off + 28);
+      mk('zip', off, off + 30 + ln + lx, 'read', `local file header, ${name}, padded with an extra field so the data lands on a sector`);
+      mk('zip', off + 30 + ln + lx, off + 30 + ln + lx + cs, 'read', `stored data, ${name}`);
+      info.zip.push([name, cs]); c += 46 + n + m + k;
+    }
+  }
+
+  const H = T.indexOf('%PDF-');
+  if (H >= 0 && H < 1024) {
+    mk('pdf', H, T.indexOf('\n', H) + 1, 'read', `%PDF- header at byte ${H}, readers look in the first 1024 bytes`);
+    const sx = T.lastIndexOf('startxref'), xo = parseInt(T.slice(sx + 10), 10), X = H + xo;
+    mk('pdf', sx, T.indexOf('%%EOF', sx) + 6, 'read', `startxref ${xo}, counted from the %PDF- header, so the real offset is ${X}`);
+    const l2 = T.indexOf('\n', X + 5), [s0, cnt] = T.slice(X + 5, l2).split(' ').map(Number);
+    let q = l2 + 1; const objs = {};
+    for (let i = 0; i < cnt; i++, q += 20) {
+      if (T[q + 17] !== 'n') continue;
+      const a = H + parseInt(T.slice(q, q + 10), 10), z = T.indexOf('endobj', a) + 7;
+      objs[s0 + i] = T.slice(a, z);
+      const head = T.slice(a, Math.min(z, a + 90)), kind = (head.match(/\/Type\s*\/(\w+)/) || [])[1];
+      mk('pdf', a, z, 'read', `object ${s0 + i}` + (kind ? `, a ${kind}` : head.includes('stream') ? ", a page's drawing commands" : ''));
+    }
+    const tr = T.indexOf('trailer', q);
+    mk('pdf', X, T.indexOf('>>', tr) + 3, 'read', 'xref table and trailer. every offset is relative to %PDF-');
+    const root = (T.slice(tr, tr + 80).match(/\/Root (\d+)/) || [])[1];
+    const pages = root && (objs[root].match(/\/Pages (\d+)/) || [])[1];
+    info.pages = pages ? +(objs[pages].match(/\/Count (\d+)/) || [])[1] : 0;
+  }
+
+  if (b.length > 34816 && str(b, 32769, 32774) === 'CD001') {
+    const seen = new Set(); info.iso = [];
+    const once = (a, z, r) => { if (!seen.has(a)) { seen.add(a); mk('iso', a, z, 'read', r); } };
+    for (let s = 16; ; s++) {
+      const o = s * 2048, ty = b[o], jol = ty === 2;
+      once(o, o + 2048, ty === 1 ? 'primary volume descriptor, sector 16, byte 32768' : jol ? 'joliet volume descriptor, the one with real file names' : ty === 255 ? 'volume descriptor set terminator' : 'volume descriptor');
+      if (ty === 255) break;
+      if (ty === 1) info.vol = str(b, o + 40, o + 72).trim();
+      const ps = le32(b, o + 132), j = jol ? 'joliet ' : '';
+      once(le32(b, o + 140) * 2048, le32(b, o + 140) * 2048 + ps, j + 'path table, little endian');
+      once(be32(b, o + 148) * 2048, be32(b, o + 148) * 2048 + ps, j + 'path table, big endian');
+      const rl = le32(b, o + 158), rs = le32(b, o + 166);
+      once(rl * 2048, rl * 2048 + rs, j + 'root directory');
+      for (let q = rl * 2048; q < rl * 2048 + rs && b[q];) {
+        const L = b[q], lba = le32(b, q + 2), sz = le32(b, q + 10), nl = b[q + 32];
+        if (!(b[q + 25] & 2)) {
+          once(lba * 2048, lba * 2048 + sz, `file extent at sector ${lba}, the same bytes the tar and the zip point at`);
+          if (jol) info.iso.push([new TextDecoder('utf-16be').decode(b.slice(q + 33, q + 33 + nl)).replace(/;1$/, ''), sz]);
+        }
+        q += L;
+      }
+    }
+  }
+  return {M, info};
+}
+
+function segments(M, total) {
+  const cuts = [...new Set([0, total, ...M.flatMap(m => [m.a, m.e])])].sort((x, y) => x - y);
+  const segs = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const a = cuts[i], e = cuts[i + 1], on = {};
+    for (const m of M) if (m.a <= a && m.e >= e && (!on[m.f] || on[m.f].k !== 'read')) on[m.f] = m;
+    segs.push({a, e, on});
+  }
+  return segs;
+}
+
+const fmt = n => n.toLocaleString('en-US');
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const hexdump = (b, a, e) => {
+  let out = '';
+  const stop = Math.min(e, a + 64);
+  for (let o = a; o < stop; o += 16) {
+    let h = '', s = '';
+    for (let i = o; i < o + 16; i++) {
+      if (i < stop) { h += b[i].toString(16).padStart(2, '0') + ' '; s += b[i] > 31 && b[i] < 127 ? String.fromCharCode(b[i]) : '.'; }
+      else h += '   ';
+    }
+    out += `<em>${o.toString(16).padStart(6, '0')}</em> ${h}${esc(s)}\n`;
+  }
+  return out + (e - a > 64 ? `<em>... ${fmt(e - a - 64)} more bytes</em>` : '');
+};
+
+async function show(buf) {
+  const b = new Uint8Array(buf), {M, info} = dissect(b), segs = segments(M, b.length);
+  const url = URL.createObjectURL(new Blob([b], {type: 'application/octet-stream'}));
+  document.getElementById('self').src = URL.createObjectURL(new Blob([b], {type: 'image/png'}));
+  let sha = 'sha256 needs https';
+  try { sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map(x => x.toString(16).padStart(2, '0')).join(''); } catch (err) {}
+  document.getElementById('size').textContent = `${fmt(b.length)} bytes.`;
+  const present = FACES.filter(f => M.some(m => m.f === f[0]));
+  const list = a => a.map(([n, s]) => `<i title="${esc(n)}, ${fmt(s)} bytes">${esc(n.split('/').pop())}</i>`).join('');
+  const infoFor = {
+    png: () => info.size ? `${info.size[0]} x ${info.size[1]}, ${info.chunks.length} chunks` : '',
+    html: () => 'you are looking at it',
+    zip: () => list(info.zip || []),
+    pdf: () => `${info.pages} pages`,
+    tar: () => list(info.tar || []),
+    sh: () => `bash it, it prints its own map`,
+    iso: () => `mounts as ${esc(info.vol || 'a disk')}`,
+  };
+  const cols = `var(--depth) repeat(${present.length},minmax(0,1fr))`;
+  const body = document.getElementById('body');
+  body.innerHTML = `<section class=faces style="--n:${present.length}"><div class=lead></div>${present.map(([f, n]) => `
+    <div class=face data-f=${f}><div class=sw style="background-image:${bg(f, 'read')}"></div><b>${n}</b>
+    <span class=info>${infoFor[f]()}</span>
+    <a class=dl href="${url}" download="rename-it.${f}">save as .${f}</a>
+    <code class="sha mono" title="sha256">${sha}</code></div>`).join('')}
+    <div class=note><b>same sha256 under every button.</b>it's one file. the name you save it under decides which format you get.</div></section>
+    <section class=well><div class=log><div class=trk style="grid-template-columns:${cols}"><div>BYTE</div>${present.map(([f, n]) => `<div>${n}</div>`).join('')}</div>
+    ${segs.map((s, i) => {
+      const w = 1 + Math.floor(Math.log2(s.e - s.a + 1));
+      return `<div class=row data-i=${i} style="height:${Math.round(6 + w * 3.3)}px;grid-template-columns:${cols}"><div class="d mono">${fmt(s.a)}</div>${present.map(([f]) => {
+        const m = s.on[f];
+        return `<div class="c t-${f}"${m ? ` style="background-image:${bg(f, m.k)}"` : ''}></div>`;
+      }).join('')}</div>`;
+    }).join('')}</div><aside class=detail id=detail></aside></section>
+    <footer class=foot><span class=mono>${fmt(b.length)} bytes, ${segs.length} ranges, ${M.length} things the readers look at</span><a href="https://github.com/xevrion/rename-it-and-it-changes">how it works, and the builder</a></footer>
+    <pre id=marks hidden>${JSON.stringify(M.map(m => [m.f, m.a, m.e, m.k]))}</pre>`;
+  if (present.length < 7) body.querySelector('.faces').style.gridTemplateColumns = `${cols} var(--side)`;
+  const det = document.getElementById('detail'), log = body.querySelector('.log');
+  let sel = null;
+  const pick = i => {
+    const s = segs[i];
+    if (!s) return;
+    if (sel) sel.classList.remove('sel');
+    sel = log.querySelector(`.row[data-i="${i}"]`); sel.classList.add('sel');
+    const on = present.filter(([f]) => s.on[f]), off = present.filter(([f]) => !s.on[f]);
+    det.innerHTML = `<div class=rng>bytes ${fmt(s.a)} to ${fmt(s.e - 1)}</div><div class="len mono">${fmt(s.e - s.a)} bytes, starting at 0x${s.a.toString(16)}</div>
+      <ul>${on.map(([f, n]) => `<li class=${s.on[f].k}><span class=s style="background-image:${bg(f, s.on[f].k)}"></span><b>${n}</b><span>${esc(s.on[f].r)}</span></li>`).join('')}</ul>
+      ${off.length ? `<p class=none>${on.length ? 'never looked at by' : 'nobody reads these bytes, not even'} ${off.map(f => f[1]).join(', ')}</p>` : ''}
+      <pre class="hex mono">${hexdump(b, s.a, s.e)}</pre>`;
+  };
+  log.addEventListener('pointerover', ev => { const r = ev.target.closest('.row'); if (r && ev.pointerType === 'mouse') pick(+r.dataset.i); });
+  log.addEventListener('pointerdown', ev => { const r = ev.target.closest('.row'); if (r) pick(+r.dataset.i); });
+  pick(0);
+  for (const card of body.querySelectorAll('.face')) {
+    card.addEventListener('pointerenter', () => { log.classList.add('focus'); log.querySelectorAll('.t-' + card.dataset.f).forEach(c => c.classList.add('t-focus')); });
+    card.addEventListener('pointerleave', () => { log.classList.remove('focus'); log.querySelectorAll('.t-focus').forEach(c => c.classList.remove('t-focus')); });
+  }
+}
+
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) f.arrayBuffer().then(show); });
+fetch(location.href.split('#')[0], {cache: 'no-store'}).then(r => r.arrayBuffer()).then(show).catch(() => {
+  document.getElementById('body').innerHTML = `<div class=drop>this page reads its own bytes, and browsers don't let a file:// page do that.<br>serve it over http (python3 -m http.server) or drop this same file here.</div>`;
+});
+})();
 '''
 
 if __name__ == '__main__':
