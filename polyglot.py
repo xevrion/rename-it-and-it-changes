@@ -695,6 +695,7 @@ def build(files, faces, size, img, segs):
         L.boundary('isOv', first and has('sh'))
         first = False
         iso_at = L.cur
+        assert iso_at == ISO_BASE, 'the iso volume has to start at byte 32768'
         L.put(bytes(ISO_SECTORS * 2048))
     for kind, blob in later:
         place_floating(L, kind, blob, img, first and has('sh'))
@@ -934,6 +935,16 @@ h1 span{display:block}
 .hex em{font-style:normal;color:#a19d92}
 .foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 20px;margin-top:28px;font-size:13px;font-stretch:85%;color:var(--soft)}
 .foot a{color:var(--ink)}
+.make{margin-top:56px;border-top:2px solid var(--ink);padding-top:20px}
+.make h2{font-size:clamp(34px,5vw,56px);font-weight:800;font-stretch:62%;text-transform:uppercase;margin:0 0 16px;line-height:.9}
+.make .in{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.make .dl{display:inline-block;padding:11px 14px}
+.make .dl[disabled]{opacity:.35;cursor:default}.make .dl[disabled]:hover{background:var(--paper);color:var(--ink)}
+.make .dl.go{background:var(--ink);color:var(--paper)}
+.make input[type=file]{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.make .st{font-size:14px;font-stretch:85%;color:var(--soft);line-height:1.4;flex:1 1 260px}
+.make .out{margin-top:16px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;font-size:13.5px;font-stretch:85%}
+.make .out code{font-size:10.5px;color:var(--soft);word-break:break-all}
 .drop{border:2px dashed var(--ink);padding:40px;text-align:center;font-size:18px;font-stretch:85%;line-height:1.4;margin:20px 0}
 @media (max-width:1100px){
   :root{--depth:58px}
@@ -958,7 +969,7 @@ const st = document.createElement('style'); st.textContent = css; document.head.
 
 app.innerHTML = `<header class=top><div><h1><span>rename it</span><span>and it</span><span>changes</span></h1>
 <p class=sub>one file, seven formats, the exact same bytes. <b id=size></b></p></div>
-<figure class=core><img id=self alt="this file, decoded as a png"><figcaption>this file, opened as a png. it's a picture of its own byte map.</figcaption></figure></header>
+<figure class=core><img id=self alt="this file, decoded as a png"><figcaption>this file, opened as a png.</figcaption></figure></header>
 <div id=body><p class=sub>reading my own bytes...</p></div>`;
 
 const str = (b, a, e) => { let s = ''; for (let i = a; i < e; i++) s += String.fromCharCode(b[i]); return s; };
@@ -1123,6 +1134,206 @@ const hexdump = (b, a, e) => {
   return out + (e - a > 64 ? `<em>... ${fmt(e - a - 64)} more bytes</em>` : '');
 };
 
+
+// ---- make your own: a port of polyglot.py's layout, for any picture and any files
+const MK = (() => {
+const A = s => Uint8Array.from(s, c => c.charCodeAt(0) & 255);
+const U = s => new TextEncoder().encode(s);
+const Z = n => new Uint8Array(n);
+const cat = (...a) => { const o = Z(a.reduce((n, x) => n + x.length, 0)); let p = 0; for (const x of a) { o.set(x, p); p += x.length; } return o; };
+function pack(fmt, ...v) {
+  const le = fmt[0] === '<', f = fmt.slice(1), sz = {B: 1, H: 2, I: 4};
+  const dv = new DataView(new ArrayBuffer([...f].reduce((n, c) => n + sz[c], 0)));
+  let o = 0;
+  [...f].forEach((c, i) => { if (c === 'B') dv.setUint8(o, v[i]); else if (c === 'H') dv.setUint16(o, v[i], le); else dv.setUint32(o, v[i], le); o += sz[c]; });
+  return new Uint8Array(dv.buffer);
+}
+const b16 = n => cat(pack('<H', n), pack('>H', n)), b32 = n => cat(pack('<I', n), pack('>I', n));
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (b, a = 0, e = b.length) => { let c = 0xffffffff; for (let i = a; i < e; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const BAD = new Set(A('\n\'"`()<>;&|#\\$!{}[]*?~'));
+const bad = b => [...b].some(x => BAD.has(x));
+const deflate = async b => new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+const roundup = (n, k) => Math.ceil(n / k) * k;
+
+class Lay {
+  constructor() { this.b = Z(1 << 20); this.n = 0; this.cur = 0; this.chunks = []; this.fix = []; }
+  grow(n) { if (n > this.b.length) { const nb = Z(Math.max(n, this.b.length * 2)); nb.set(this.b); this.b = nb; } if (n > this.n) this.n = n; }
+  at(p, d) { this.grow(p + d.length); this.b.set(d, p); }
+  put(d) { const s = this.cur; this.at(s, d); this.cur += d.length; return s; }
+  padTo(p) { if (p < this.cur) throw Error('layout overflow'); this.grow(p); this.cur = p; }
+  boundary(t, safe) {
+    if (safe) while (bad(pack('>I', this.cur - (this.chunks[this.chunks.length - 1][1] + 8)))) this.put(Z(1));
+    this.chunks.push([t, this.cur + 4]); this.put(Z(12));
+  }
+}
+const ihdr = (w, h) => { const body = cat(A('IHDR'), pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)); return cat(pack('>I', 13), body, pack('>I', crc32(body))); };
+function safeSize(w, h) {
+  for (let dw = 0; dw < 64; dw++) for (let dh = 0; dh < 64; dh++) if (!bad(ihdr(w + dw, h + dh))) return [w + dw, h + dh];
+  throw Error('no shell safe size');
+}
+function paxrec(k, v) { const body = cat(A(` ${k}=`), v, A('\n')); let n = body.length + 1; while (String(n).length + body.length !== n) n++; return cat(A(String(n)), body); }
+function tarFields(L, pos, size, type, name, now) {
+  if (name != null) { const f = Z(100); f.set(U(name).slice(0, 100)); L.at(pos, f); }
+  L.at(pos + 100, A('0000644\0' + '0000000\0' + '0000000\0' + size.toString(8).padStart(11, '0') + '\0' + now.toString(8).padStart(11, '0') + '\0'));
+  L.at(pos + 148, A('        ')); L.at(pos + 156, A(type)); L.at(pos + 257, A('ustar\x0000'));
+  const owner = Z(32); owner.set(A('polyglot')); L.at(pos + 265, owner); L.at(pos + 297, owner);
+  L.fix.push(() => { L.at(pos + 148, A('        ')); let s = 0; for (let i = pos; i < pos + 512; i++) s += L.b[i]; L.at(pos + 148, A(s.toString(8).padStart(6, '0') + '\0 ')); });
+}
+const date7 = d => Uint8Array.from([d.getUTCFullYear() - 1900, d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), 0]);
+function dirRec(lba, size, flags, name, d) {
+  const n = name.length, ln = 33 + n + (1 - n % 2), r = Z(ln);
+  r.set(cat(Uint8Array.from([ln, 0]), b32(lba), b32(size), date7(d), Uint8Array.from([flags, 0, 0]), b16(1), Uint8Array.from([n]), name));
+  return r;
+}
+function isoNames(files) {
+  const used = new Set();
+  return files.map(f => {
+    const dot = f.name.lastIndexOf('.'), clean = s => s.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+    let stem = clean(dot > 0 ? f.name.slice(0, dot) : f.name).slice(0, 8) || 'FILE', ext = clean(dot > 0 ? f.name.slice(dot + 1) : '').slice(0, 3);
+    let nm = stem + '.' + ext, i = 1;
+    while (used.has(nm)) nm = stem.slice(0, 6) + '~' + (i++) + '.' + ext;
+    used.add(nm);
+    // joliet names are utf-16 big endian
+    const s = f.name.slice(0, 100) + ';1', ju = Z(s.length * 2);
+    for (let k = 0; k < s.length; k++) { ju[2 * k] = s.charCodeAt(k) >> 8; ju[2 * k + 1] = s.charCodeAt(k) & 255; }
+    return [A(nm + ';1'), ju];
+  });
+}
+const cmp = (a, b) => { for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; };
+function isoStructs(files, names, total, d) {
+  const s = 16, root = s + 7, jroot = s + 8, sec = x => { const o = Z(2048); o.set(x); return o; };
+  const pt = (lba, big) => cat(Uint8Array.from([1, 0]), pack(big ? '>I' : '<I', lba), pack(big ? '>H' : '<H', 1), Z(2));
+  const dir = (lba, jol) => {
+    const items = files.map((f, i) => [names[i][jol ? 1 : 0], f]).sort((x, y) => cmp(x[0], y[0]));
+    const recs = cat(dirRec(lba, 2048, 2, Z(1), d), dirRec(lba, 2048, 2, Uint8Array.from([1]), d), ...items.map(([nm, f]) => dirRec(f.data / 2048, f.bytes.length, 0, nm, d)));
+    if (recs.length > 2048) throw Error('too many files for one directory sector');
+    return sec(recs);
+  };
+  const stamp = A(d.toISOString().replace(/\D/g, '').slice(0, 14) + '00\0');
+  const vd = (kind, jol) => {
+    const v = Z(2048); v[0] = kind; v.set(A('CD001'), 1); v[6] = 1;
+    v.fill(32, 8, 72);
+    if (jol) { const id = 'my-polyglot'; for (let k = 0; k < id.length; k++) v[41 + 2 * k] = id.charCodeAt(k); for (let k = 40 + 2 * id.length; k < 72; k += 2) { v[k] = 0; v[k + 1] = 32; } }
+    else v.set(A('MY_POLYGLOT'), 40);
+    v.set(b32(total), 80); if (jol) v.set(A('%/E'), 88);
+    v.set(b16(1), 120); v.set(b16(1), 124); v.set(b16(2048), 128); v.set(b32(10), 132);
+    v.set(pack('<I', jol ? s + 5 : s + 3), 140); v.set(pack('>I', jol ? s + 6 : s + 4), 148);
+    v.set(dirRec(jol ? jroot : root, 2048, 2, Z(1), d), 156);
+    v.fill(32, 190, 813);
+    v.set(stamp, 813); v.set(stamp, 830); v.set(A('0'.repeat(16) + '\0'), 847); v.set(A('0'.repeat(16) + '\0'), 864); v[881] = 1;
+    return v;
+  };
+  const term = Z(2048); term[0] = 255; term.set(A('CD001'), 1); term[6] = 1;
+  return cat(vd(1, false), vd(2, true), term, sec(pt(root, false)), sec(pt(root, true)), sec(pt(jroot, false)), sec(pt(jroot, true)), dir(root, false), dir(jroot, true));
+}
+const pdfStr = s => s.replace(/[^\x20-\x7e]/g, '?').replace(/[\\()]/g, m => '\\' + m);
+
+async function build(img, files, viewer) {
+  const now = new Date(), secs = Math.floor(now / 1000);
+  const dosT = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosD = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const {w, h, rgba} = img;
+  const raw = Z(h * (w * 4 + 1));
+  for (let y = 0; y < h; y++) raw.set(rgba.subarray(y * w * 4, (y + 1) * w * 4), y * (w * 4 + 1) + 1);
+  const idat = await deflate(raw);
+  const rgb = Z(w * h * 3);
+  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) { const a = rgba[i + 3] / 255; for (let k = 0; k < 3; k++) rgb[j + k] = Math.round(rgba[i + k] * a + 255 * (1 - a)); }
+  const pdfImg = await deflate(rgb);
+  files = files.map(f => ({name: f.name.replace(/[\x00-\x1f/\\]/g, '_'), bytes: f.bytes}));
+  for (const f of files) { f.zipname = 'my-polyglot/' + f.name; f.crc = crc32(f.bytes); if (U(f.zipname).length > 133) throw Error('file name too long: ' + f.name); }
+
+  const L = new Lay(), H = 157;
+  L.put(A('\x89PNG\r\n\x1a\n')); L.chunks.push(['IHDR', 8]); L.put(ihdr(w, h).slice(0, 21));
+  L.boundary('heAd');
+  L.put(A(" 2>/dev/null;:<<'EOT'\n"));
+  tarFields(L, 0, 0, 'x', null, secs);
+  L.at(H, A('%PDF-1.7\n'));
+  L.padTo(512);
+  let rs = L.put(A('000000 comment='));
+  L.put(viewer.head);
+  const list = files.map(f => `  ${f.name}  (${f.bytes.length} bytes)`).join('\n');
+  const msg = `a polyglot, made in the browser by rename-it-and-it-changes\n\nthis file is a png, a web page, a zip, a pdf, a tar, a shell script and an iso\ndisk image, all at once. inside the zip, the tar and the iso:\n\n${list}\n\nrename it: .png .html .zip .pdf .tar .sh .iso\n`;
+  L.put(cat(A('\nEOT\n'), U(`[ -t 2 ] && printf '\\033[2A\\033[J' >&2\ncat <<'MAP'\n${msg}MAP\nexit 0\n`)));
+  let first = true;
+  const js = L.cur + 12 + viewer.js.length <= 32768 - 24;
+  if (js) { L.boundary('scRp', first); first = false; L.put(viewer.js); }
+  L.padTo(32768 - 12); L.boundary('isOv', first); first = false;
+  const isoAt = L.cur; L.put(Z(9 * 2048));
+  if (!js) { L.boundary('scRp'); L.put(viewer.js); }
+  L.boundary('IDAT'); L.put(idat);
+  let hp = 0;
+  files.forEach((f, i) => {
+    const prec = paxrec('path', U(f.zipname));
+    if (i > 0) { hp = L.cur; tarFields(L, hp, 0, 'x', 'PaxHeader', secs); L.padTo(hp + 512); rs = L.put(A('000000 comment=')); }
+    L.boundary('fiLe');
+    const data = roundup(L.cur + 1 + prec.length + 512, 2048);
+    L.padTo(data - 512 - prec.length - 1); L.put(A('\n')); L.at(rs, A(String(L.cur - rs).padStart(6, '0'))); L.put(prec);
+    L.at(hp + 124, A((data - 512 - (hp + 512)).toString(8).padStart(11, '0') + '\0'));
+    tarFields(L, data - 512, f.bytes.length, '0', f.zipname, secs);
+    const nm = U(f.zipname), ex = 167 - 30 - nm.length;
+    const lfh = cat(pack('<IHHHHHIIIHH', 0x04034b50, 10, 0x800, 0, dosT, dosD, f.crc, f.bytes.length, f.bytes.length, nm.length, ex), nm, pack('<HH', 0x7970, ex - 4), Z(ex - 4));
+    f.lfh = data - 167; L.at(f.lfh, lfh);
+    L.padTo(data); f.data = L.put(f.bytes); L.padTo(roundup(L.cur, 512));
+  });
+  L.put(Z(1024));
+  L.at(isoAt, isoStructs(files, isoNames(files), roundup(L.cur, 2048) / 2048, now));
+
+  // pdf: one page, the picture and the list
+  L.boundary('pdFb');
+  const pw = 612, iw = 516, ih = Math.min(500, Math.round(iw * h / w)), iw2 = Math.round(ih * w / h);
+  let content = `q ${iw2} 0 0 ${ih} 48 ${740 - ih} cm /Im1 Do Q\nBT /F1 20 Tf 48 ${712 - ih} Td (a polyglot) Tj ET\n`;
+  let y = 690 - ih;
+  for (const line of ['png, web page, zip, pdf, tar, shell script and iso, one file.', '', ...files.map(f => `${f.name}  ${f.bytes.length} bytes`)].slice(0, 40)) {
+    content += `BT /F2 10 Tf 48 ${y} Td (${pdfStr(line)}) Tj ET\n`; y -= 14; if (y < 40) break;
+  }
+  const objs = {
+    1: A('<</Type/Catalog/Pages 2 0 R>>'), 2: A('<</Type/Pages/Kids[3 0 R]/Count 1>>'),
+    3: A(`<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${pw} 792]/Resources<</Font<</F1 5 0 R/F2 6 0 R>>/XObject<</Im1 7 0 R>>>>/Contents 4 0 R>>`),
+    4: cat(A(`<</Length ${content.length}>>stream\n`), A(content), A('\nendstream')),
+    5: A('<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>'), 6: A('<</Type/Font/Subtype/Type1/BaseFont/Courier>>'),
+    7: cat(A(`<</Type/XObject/Subtype/Image/Width ${w}/Height ${h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode/Length ${pdfImg.length}>>stream\n`), pdfImg, A('\nendstream')),
+    8: A('<</Title(a polyglot)/Creator(rename-it-and-it-changes)>>'),
+  };
+  const off = {};
+  for (let k = 1; k <= 8; k++) off[k] = L.put(cat(A(`${k} 0 obj\n`), objs[k], A('\nendobj\n'))) - H;
+  const x = L.cur;
+  let xr = 'xref\n0 9\n0000000000 65535 f \n';
+  for (let k = 1; k <= 8; k++) xr += String(off[k]).padStart(10, '0') + ' 00000 n \n';
+  L.put(A(xr + 'trailer\n<</Size 9/Root 1 0 R/Info 8 0 R>>\n'));
+  const trailer = A(`startxref\n${x - H}\n%%EOF\n`);
+
+  L.boundary('ziPd');
+  const cd = L.cur;
+  for (const f of files) {
+    const nm = U(f.zipname);
+    L.put(cat(pack('<IHHHHHHIIIHHHHHII', 0x02014b50, 0x031e, 10, 0x800, 0, dosT, dosD, f.crc, f.bytes.length, f.bytes.length, nm.length, 0, 0, 0, 0, (0o100644 << 16) >>> 0, f.lfh), nm));
+  }
+  const eocd = L.cur, tail = trailer.length + 16, pad = (2048 - (eocd + 22 + tail) % 2048) % 2048;
+  if (pad + tail > 65535) throw Error('zip comment too long');
+  L.put(pack('<IHHHHIIH', 0x06054b50, 0, 0, files.length, files.length, eocd - cd, cd, pad + tail));
+  L.padTo(L.cur + pad); L.put(trailer);
+  L.boundary('IEND'); L.put(Z(4));
+
+  const out = L.b.slice(0, L.n), ranges = L.chunks.map(([t, hd], i) => [t, hd, hd + 8, i + 1 < L.chunks.length ? L.chunks[i + 1][1] - 4 : hd + 8]);
+  for (const [t, hd, ds, de] of ranges) { out.set(pack('>I', de - ds), hd); out.set(A(t), hd + 4); }
+  const crcs = () => { for (const [t, hd, ds, de] of ranges) out.set(pack('>I', crc32(out, hd + 4, de)), de); };
+  crcs(); L.b = out; for (const f of L.fix) f(); crcs();
+  return out;
+}
+
+async function decode(file) {
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const w0 = Math.max(1, Math.round(bmp.width * k)), h0 = Math.max(1, Math.round(bmp.height * k));
+  const [w, h] = safeSize(w0, h0);           // a transparent edge of a few pixels keeps bash happy
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.drawImage(bmp, 0, 0, w0, h0);
+  return {w, h, rgba: new Uint8Array(g.getImageData(0, 0, w, h).data.buffer)};
+}
+return {build, decode};
+})();
+
 async function show(buf) {
   const b = new Uint8Array(buf), {M, info} = dissect(b), segs = segments(M, b.length);
   const url = URL.createObjectURL(new Blob([b], {type: 'application/octet-stream'}));
@@ -1136,9 +1347,9 @@ async function show(buf) {
     png: () => info.size ? `${info.size[0]} x ${info.size[1]}, ${info.chunks.length} chunks` : '',
     html: () => 'you are looking at it',
     zip: () => list(info.zip || []),
-    pdf: () => `${info.pages} pages`,
+    pdf: () => `${info.pages} page${info.pages === 1 ? '' : 's'}`,
     tar: () => list(info.tar || []),
-    sh: () => `bash it, it prints its own map`,
+    sh: () => `run it with bash, ${info.shLines} lines`,
     iso: () => `mounts as ${esc(info.vol || 'a disk')}`,
   };
   const cols = `var(--depth) repeat(${present.length},minmax(0,1fr))`;
@@ -1157,6 +1368,12 @@ async function show(buf) {
         return `<div class="c t-${f}"${m ? ` style="background-image:${bg(f, m.k)}"` : ''}></div>`;
       }).join('')}</div>`;
     }).join('')}</div><aside class=detail id=detail></aside></section>
+    <section class=make><h2>make your own</h2><div class=in>
+      <label class=dl>pick a picture<input type=file accept="image/*" id=mki></label>
+      <label class=dl>pick some files<input type=file multiple id=mkf></label>
+      <button class="dl go" id=mkb disabled>build it</button>
+      <span class=st id=mks>your picture becomes the png face, your files go in the zip, the tar and the iso. nothing leaves your browser.</span></div>
+      <div class=out id=mko></div></section>
     <footer class=foot><span class=mono>${fmt(b.length)} bytes, ${segs.length} ranges, ${M.length} things the readers look at</span><a href="https://github.com/xevrion/rename-it-and-it-changes">how it works, and the builder</a></footer>
     <pre id=marks hidden>${JSON.stringify(M.map(m => [m.f, m.a, m.e, m.k]))}</pre>`;
   if (present.length < 7) body.querySelector('.faces').style.gridTemplateColumns = `${cols} var(--side)`;
@@ -1176,6 +1393,27 @@ async function show(buf) {
   log.addEventListener('pointerover', ev => { const r = ev.target.closest('.row'); if (r && ev.pointerType === 'mouse') pick(+r.dataset.i); });
   log.addEventListener('pointerdown', ev => { const r = ev.target.closest('.row'); if (r) pick(+r.dataset.i); });
   pick(0);
+  const T = new TextDecoder('latin1').decode(b), hs = T.indexOf('<html'), pe = T.indexOf('>', T.indexOf('<plaintext', hs)) + 1;
+  const js0 = T.indexOf('/*@' + 'js{*/'), js1 = T.indexOf('/*}js' + '@*/') + 9;
+  const viewer = {head: b.slice(hs, pe), js: b.slice(js0, js1)};
+  const $ = id => document.getElementById(id), mst = $('mks');
+  let pic = null, extra = [];
+  $('mki').addEventListener('change', e => { pic = e.target.files[0] || null; $('mkb').disabled = !pic; mst.textContent = pic ? `picture: ${pic.name}. ${extra.length ? extra.length + ' files picked.' : 'pick some files too, or it carries just the picture.'}` : mst.textContent; });
+  $('mkf').addEventListener('change', e => { extra = [...e.target.files]; mst.textContent = `${extra.length} files picked.` + (pic ? '' : ' now a picture.'); });
+  $('mkb').addEventListener('click', async () => {
+    $('mkb').disabled = true; mst.textContent = 'building...';
+    try {
+      const img = await MK.decode(pic);
+      const list = await Promise.all((extra.length ? extra : [pic]).map(async f => ({name: f.name, bytes: new Uint8Array(await f.arrayBuffer())})));
+      const out = await MK.build(img, list, viewer);
+      window.lastPolyglot = out;
+      const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', out))].map(x => x.toString(16).padStart(2, '0')).join('');
+      const u = URL.createObjectURL(new Blob([out], {type: 'application/octet-stream'}));
+      mst.textContent = `done, ${fmt(out.length)} bytes, ${img.w} x ${img.h}. same file under every name:`;
+      $('mko').innerHTML = ['png', 'html', 'zip', 'pdf', 'tar', 'sh', 'iso'].map(x => `<a class=dl href="${u}" download="my-polyglot.${x}">.${x}</a>`).join('') + `<code class=mono>${h}</code>`;
+    } catch (err) { mst.textContent = 'that broke: ' + err.message; }
+    $('mkb').disabled = false;
+  });
   for (const card of body.querySelectorAll('.face')) {
     card.addEventListener('pointerenter', () => { log.classList.add('focus'); log.querySelectorAll('.t-' + card.dataset.f).forEach(c => c.classList.add('t-focus')); });
     card.addEventListener('pointerleave', () => { log.classList.remove('focus'); log.querySelectorAll('.t-focus').forEach(c => c.classList.remove('t-focus')); });

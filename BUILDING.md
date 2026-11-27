@@ -356,7 +356,7 @@ browsers parse html from byte 0 and never refuse anything. so the png signature,
 
 the page must end in a way that stops the rest of the file from being parsed as markup, cuz the binary part is full of `<` bytes. `<plaintext>` does that: everything after it is raw text, there's no end tag, nothing can close it. style it `display:none` and the whole rest of the file is invisible text.
 
-the head has to stay small, cuz it's in the first 32 KB with the script and everything else. so the page's real javascript (about 22 KB) is stored later in the file, inside that raw text, between two markers, and the head's one line loader pulls it back out of `plaintext.textContent`:
+the head has to stay small, cuz it's in the first 32 KB with the script and everything else. so the page's real javascript (38 KB with the make your own builder in it) is stored later in the file, inside that raw text, between two markers, and the head's one line loader pulls it back out of `plaintext.textContent`:
 
 ```html
 <script>addEventListener("DOMContentLoaded",function(){var t=document.querySelector("plaintext").textContent;
@@ -372,8 +372,9 @@ the head has to stay small, cuz it's in the first 32 KB with the script and ever
 0 - 526       junk text, hidden (png, tar header, shell line, %PDF-, pax record start)
 527 - 1340    <html> head, the loader, <plaintext>
 1341 - ...    the script for bash (raw text to the browser)
-...           scRp: the page's javascript, read back out of the raw text and run
-32768 - ...   the iso, the picture, the files, the pdf, the zip: all raw text to the browser
+...           the picture slot, the iso: raw text to the browser
+51200 - ...   scRp: the page's javascript, read back out of the raw text and run
+...           the files, the pdf, the zip: all raw text to the browser
 ```
 
 ### prove it

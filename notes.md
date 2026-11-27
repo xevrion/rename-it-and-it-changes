@@ -65,6 +65,14 @@ three unrelated formats, one cause: `Layout.pad_to()` wrote zeros while moving t
 
 **3 lines of stderr that were 2.** a bug in verify.sh, not the file: `splitlines()` also splits on `\r`, and the first error contains `\x89PNG\r`.
 
+### make your own, the browser port
+
+- the page carries a javascript port of the layout. it reuses the page's own head and script bytes for the new file's html face, so a polyglot made in the browser dissects itself the same way
+- the user's picture is truecolor + alpha (colour type 6) instead of a palette, compressed with `CompressionStream('deflate')`, which is zlib format, exactly what IDAT wants
+- shell safety for a picture you can't choose the size of: the canvas grows by a few transparent pixels until the IHDR bytes are safe. a 333 x 201 test picture came out 333 x 203
+- the heAd chunk's length in the browser build is always 32,715 (it runs to the iso), bytes `00 00 7F CB`, safe, so no nudge needed there
+- tested by setting the file inputs from a harness with `DataTransfer`, clicking build, and pulling the bytes back out base64 through the dom. 104,448 bytes, passes pngcheck, unzip, bsdtar, tarfile, qpdf, PDFKit, bash, hdiutil
+
 ### why the non obvious choices
 
 - **fixed 6 digit pax length (`000000 comment=`).** a pax record starts with its own total length *including those digits*, and the comment is opened before i know what goes in it. leading zeros are legal for both bsdtar and tarfile, so the length is a fixed width placeholder patched at the end
@@ -88,4 +96,4 @@ reading the formats as "where does each one promise not to look". once i had tha
 - make the zip compress the files and keep tar and iso on the stored copy, see how much smaller it gets
 - test on Windows: does Explorer mount the iso, and does its zip reader like the comment trick
 - GNU tar and pdf.js, which i didn't have here
-- a JS port of the builder in the page, so you can pick your own picture and files and download your own polyglot
+- make the browser builder do the core log picture and the eight pdf pages too, right now a custom polyglot gets one pdf page

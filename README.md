@@ -47,18 +47,16 @@ offset          what's there                                 PNG        HTML    
 166 - 511       ustar magic, owner names                     skips      junk text                          header fields    heredoc
 512 - 526       "000000 comment="                            skips      junk text                          pax record       heredoc
 527 - 1340      <html> ... <plaintext>                       skips      THE PAGE                           comment value    heredoc
-1341 - 3780     EOT, the script, exit 0                      skips      raw text                           comment value    THE SCRIPT
-3781 - 3792     crc + length + "scRp"                        chunk hdr  raw text                           comment value
-3793 - 25928    the page's javascript                        skips      run by the                         comment value
-                                                                        page
-25929 - 32755   (nothing, the iso system area)               skips      raw text                           comment value                      system area
+1341 - 3794     EOT, the script, exit 0                      skips      raw text                           comment value    THE SCRIPT
+3795 - 32755    PLTE, IDAT (the picture), paDd padding       PICTURE    raw text                           comment value                      system area
 32756 - 32767   crc + length + "isOv"                        chunk hdr  raw text                           comment value
 32768 - 51199   volume descriptors, path tables, root dirs   skips      raw text                           comment value                      VOLUME
-51200 - 67583   PLTE, IDAT (the picture), paDd padding       PICTURE    raw text                           comment value
-67584 - 69074   crc + "fiLe", path=.../polyglot.py           chunk hdr  raw text                           comment, path
-69120 - 69631   ustar header with a zip local header         skips      raw text    local hdr              file header
+51200 - 89696   crc + "scRp", the page's javascript          skips      run by the                         comment value
+                                                                        page
+89700 - 91602   crc + "fiLe", path=.../polyglot.py           chunk hdr  raw text                           comment, path
+91648 - 92159   ustar header with a zip local header         skips      raw text    local hdr              file header
                 hiding in its prefix field
-69632 - ...     polyglot.py, stored ONCE                     skips      raw text    file data              file data                          file data
+92160 - ...     polyglot.py, stored ONCE                     skips      raw text    file data              file data                          file data
 ...             same again for verify.sh, README, BUILDING   skips      raw text    ...                    ...                                ...
 ~ -             two zero blocks                              skips      raw text                           end of archive
 ~ -             crc + "pdFb", 22 pdf objects, xref table     chunk hdr  raw text                objects
@@ -149,6 +147,12 @@ the zip local header for each file has to sit right before the data, and so does
 
 hdiutil also wants the whole file to be a whole number of sectors, so the zip comment gets some padding to make the file size a multiple of 2048.
 
+## make your own
+
+at the bottom of the page there's a "make your own" box: pick a picture and some files and it builds you a polyglot of your own, in your browser, nothing gets uploaded. it's a javascript port of the same layout (`MK.build` in the page script). your picture becomes the png face (resized to at most 1600 px, then a few transparent pixels get added to one edge until the IHDR is shell safe), your files go in the zip, the tar and the iso, the pdf is one page with your picture and the list, the shell script prints the list, and the html face is this same viewer, so your file dissects itself too.
+
+i tested it by driving the page from a harness with a 333 x 201 picture and two files: the result (104,448 bytes, nudged to 333 x 203) passes `pngcheck`, `unzip -t`, bsdtar, tarfile, `qpdf --check`, PDFKit, bash and hdiutil, and the file on the mounted disk is byte for byte the one in the zip.
+
 ## limits
 
 | | |
@@ -161,13 +165,13 @@ hdiutil also wants the whole file to be a whole number of sectors, so the zip co
 | tar | tested with bsdtar (macOS `tar`) and python's `tarfile`. GNU tar isn't on this machine, so it's untested |
 | iso | tested with hdiutil and Finder on macOS. 8.3 names in the plain directory, real names through joliet. Windows untested |
 | zip | files are stored, not compressed, so the bytes can be shared with tar and iso |
-| sizes | the page markup and script have to fit before byte 32768 (they're about 26 KB now, the script moves after the iso if it grows), the picture has a 16 KB slot, the root directory is one sector (about 40 files max), and everything after the zip's EOCD has to be under 64 KB (it's about 1 KB) |
+| sizes | the page markup and the shell script have to fit before byte 32768 (about 4 KB), the page's javascript goes there too if it fits and after the iso if it doesn't (it's 38 KB now, so it's after), the picture has a 16 KB slot, the root directory is one sector (about 40 files max), and everything after the zip's EOCD has to be under 64 KB (it's about 1 KB) |
 
 ## files
 
 | file | what |
 |---|---|
-| `polyglot.py` | the builder. standard library only, one function per format, `--faces` builds any stage, `--map` prints the byte map |
+| `polyglot.py` | the builder. standard library only, one function per format, `--faces` builds any stage, `--map` prints the byte map. the page's javascript (the viewer and the make your own port) is a string inside it |
 | `index.html` | the output, and the live site. also a png, a zip, a pdf, a tar, a script and an iso |
 | `verify.sh` | runs every format through real readers and checks the claim |
 | `BUILDING.md` | build your own, from an empty file to all seven faces, one checkpoint per format |
